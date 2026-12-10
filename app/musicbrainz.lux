@@ -79,3 +79,52 @@ fn string video_id_de_url(string url):
         if len(id2) == 11:
             return id2
     return ""
+
+# ─── Géneros de los artistas que escucho ─────────────────────────────────────
+# Un artista por llamada (dos peticiones: buscar y pedir sus géneros), solo de
+# los que tienen escuchas. Sin red, o si MusicBrainz frena por exceso de peticiones (503), espera 2 minutos.
+fn void mb_generos_tick():
+    if state.get("mb_pausa", "") != "":
+        return
+    List<Json> f = await sqlite.query("""
+        select a.id, a.name, a.name_norm from artists a
+        where a.genres is null and exists(select 1 from track_artists ta join play_history h on h.track_id = ta.track_id where ta.artist_id = a.id)
+        limit 1""")
+    if len(f) == 0:
+        return
+    string aid = jstr(f[0]["id"], "")
+    string nombre = jstr(f[0]["name"], "")
+    Json? r = mb_get("artist?query=" + http.url_encode("artist:\"" + nombre + "\"") + "&limit=3&fmt=json")
+    if r == null:
+        state.set("mb_pausa", "1", 120000)
+        return
+    # el primero que se llame igual (normalizado) y con buena puntuación
+    string mbid = ""
+    List<Json> cand = jlist(jget(r, "artists"))
+    for int i in range(0, len(cand)):
+        if mbid == "" and jint(cand[i]["score"], 0) >= 90 and normalizar(jstr(cand[i]["name"], "")) == jstr(f[0]["name_norm"], ""):
+            mbid = jstr(cand[i]["id"], "")
+    string generos = ""
+    if mbid != "":
+        await sleep(1500)
+        Json? d = mb_get("artist/" + mbid + "?inc=genres&fmt=json")
+        if d == null:
+            state.set("mb_pausa", "1", 120000)
+            return
+        generos = mb_top_generos(jlist(jget(d, "genres")), 3)
+    await sqlite.exec("update artists set genres = ? where id = ?", generos, aid)
+
+# Los `n` géneros con más votos, separados por ", "
+fn string mb_top_generos(List<Json> gs, int n):
+    List<string> elegidos = []
+    for int k in range(0, n):
+        int mejor = -1
+        string nombre = ""
+        for int i in range(0, len(gs)):
+            string g = jstr(gs[i]["name"], "")
+            if g != "" and not elegidos.contains(g) and jint(gs[i]["count"], 0) > mejor:
+                mejor = jint(gs[i]["count"], 0)
+                nombre = g
+        if nombre != "":
+            elegidos.add(nombre)
+    return elegidos.join(", ")

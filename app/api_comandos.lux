@@ -433,6 +433,8 @@ fn Json cmd_importar_ficheros(Json args):
             await os.run("ffmpeg", ["-v", "error", "-y", "-i", destino, "-an", "-map", "0:v:0", "-frames:v", "1", propia])
         importadas = importadas + 1
         ids_nuevos.add(tid)
+        # a mi nube: que mis otros equipos (móvil, web...) también la vean
+        srv_aportar(tid, titulo, artista, album)
     tocar_biblioteca()
     return { "filesSelected": elegidos, "imported": importadas, "skippedUnreadable": ilegibles, "trackIds": ids_nuevos }
 
@@ -499,11 +501,7 @@ fn Json cmd_actualizar_pista(Json args):
         await os.copy_file(imagen, os.path_join(covers_dir(), "usercover-" + tid + ".jpg"), true)
     tocar_biblioteca()
     # Subida al servidor: solo con audio en disco y si el servidor aún no la tiene.
-    List<Json> af = await sqlite.query("select rel_path, format, duration_ms from audio_files where track_id = ?", tid)
-    if len(af) > 0 and srv_activo() and ajuste("server_upload", "1") == "1" and srv_id_de(tid) == "":
-        string ruta = ruta_audio_abs(jstr(af[0]["rel_path"], ""))
-        if os.is_file(ruta) and srv_poner(tid, ruta, jstr(af[0]["format"], "opus"), titulo, artista, album, jint(af[0]["duration_ms"], 0)):
-            srv_alta(tid)
+    srv_aportar(tid, titulo, artista, album)
     return null
 
 # ─── Búsqueda ────────────────────────────────────────────────────────────────

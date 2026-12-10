@@ -256,7 +256,7 @@ fn void sync_historial():
     if desde < 0:
         desde = 0
     List<Json> mias = await sqlite.query("""
-        select t.id, t.title_norm, t.artist_norm, t.duration_ms, h.played_at, h.completed, h.ms_played
+        select t.id, t.title_norm, t.artist_norm, t.duration_ms, h.played_at, h.completed, h.ms_played, h.context
         from play_history h join tracks t on t.id = h.track_id
         where h.played_at > ? and h.id not like 'srv:%' order by h.played_at limit 500""", desde)
     if len(mias) > 0:
@@ -264,7 +264,7 @@ fn void sync_historial():
         for int i in range(0, len(mias)):
             items.add({ "id": mias[i]["id"], "titleNorm": mias[i]["title_norm"], "artistNorm": mias[i]["artist_norm"],
                         "durationMs": mias[i]["duration_ms"], "playedAt": mias[i]["played_at"], "completed": jint(mias[i]["completed"], 0) == 1,
-                        "msPlayed": jint(mias[i]["ms_played"], 0) })
+                        "msPlayed": jint(mias[i]["ms_played"], 0), "context": contexto_a_srv(jstr(mias[i]["context"], "")) })
         Json? u = srv("POST", "/plays", { "items": items }, 20000)
         if u != null and u["status"] == 200:
             ajuste_poner("srvplays_up2", str(jint(mias[len(mias) - 1]["played_at"], 0)))
@@ -286,11 +286,36 @@ fn void sync_historial():
         if tid == "":
             continue
         if len(await sqlite.query("select 1 from play_history where track_id = ? and played_at = ?", tid, cuando)) > 0:
-            await sqlite.exec("update play_history set ms_played = max(ms_played, ?) where track_id = ? and played_at = ?", jint(filas[i]["msPlayed"], 0), tid, cuando)
+            await sqlite.exec("update play_history set ms_played = max(ms_played, ?), context = coalesce(context, ?) where track_id = ? and played_at = ?",
+                jint(filas[i]["msPlayed"], 0), contexto_de_srv(jstr(filas[i]["context"], "")), tid, cuando)
             continue
-        await sqlite.exec("insert or ignore into play_history(id, track_id, played_at, ms_played, completed) values(?, ?, ?, ?, ?)",
-            "srv:" + tid + ":" + str(cuando), tid, cuando, jint(filas[i]["msPlayed"], 0), filas[i]["completed"] == true ? 1 : 0)
+        await sqlite.exec("insert or ignore into play_history(id, track_id, played_at, ms_played, completed, context) values(?, ?, ?, ?, ?, ?)",
+            "srv:" + tid + ":" + str(cuando), tid, cuando, jint(filas[i]["msPlayed"], 0), filas[i]["completed"] == true ? 1 : 0,
+            contexto_de_srv(jstr(filas[i]["context"], "")))
     ajuste_poner("srvplays_down2", str(ultimo))
+
+# El origen de una escucha viaja entre equipos. Las playlists tienen un id distinto en cada
+# equipo: al servidor va su id de servidor ("sid") y al bajar se traduce al id local.
+# Álbumes y artistas ya tienen ids globales y van tal cual.
+fn string contexto_a_srv(string ctx):
+    Json? c = parse_json(ctx)
+    if c == null or jstr(c["kind"], "") == "":
+        return ""
+    if jstr(c["kind"], "") == "playlist":
+        string sid = ajuste("srvpl:" + jstr(c["id"], ""), "")
+        return sid == "" ? str({ "kind": "playlist" }) : str({ "kind": "playlist", "sid": sid })
+    return ctx
+
+# null si no viene (la fila guarda NULL, como las escuchas sin origen)
+fn string? contexto_de_srv(string ctx):
+    Json? c = parse_json(ctx)
+    if c == null or jstr(c["kind"], "") == "":
+        return null
+    string sid = jstr(c["sid"], "")
+    if sid != "":
+        string local = local_de(sid)
+        return local == "" ? str({ "kind": "playlist" }) : str({ "kind": "playlist", "id": local })
+    return ctx
 
 # Pasa por todas mis playlists. Barato cuando no hay cambios (sin peticiones por playlist).
 fn void srv_reconciliar():

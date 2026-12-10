@@ -119,6 +119,9 @@ on start:
         )""")
     if len(await sqlite.query("select 1 from pragma_table_info('plays') where name = 'ms_played'")) == 0:
         await sqlite.exec("alter table plays add column ms_played integer not null default 0")
+    # desde dónde sonó ({"kind":"playlist","sid":"12"}, {"kind":"album","id":...}): para el resumen del año
+    if len(await sqlite.query("select 1 from pragma_table_info('plays') where name = 'context'")) == 0:
+        await sqlite.exec("alter table plays add column context text not null default ''")
     await sqlite.exec("""
         create table if not exists tracks(
             id text primary key,
@@ -989,7 +992,7 @@ group("/api"):
         return out
 
     # Historial de escucha (alimenta Inicio en todos mis equipos): por identidad, como la biblioteca.
-    # POST [{id, titleNorm, artistNorm, durationMs, playedAt, completed}] -> { stored }
+    # POST [{id, titleNorm, artistNorm, durationMs, playedAt, completed, msPlayed, context}] -> { stored }
     post endpoint("/plays", Json b):
         List<Json> items = b["items"] == null ? [] : b["items"]
         int guardadas = 0
@@ -999,16 +1002,20 @@ group("/api"):
             string sid = id_de_referencia(s_of(items[i], "id", ""), s_of(items[i], "titleNorm", ""), s_of(items[i], "artistNorm", ""), i_of(items[i], "durationMs", 0))
             if sid == "":
                 continue
-            await sqlite.exec("""insert into plays(user_id, track_id, played_at, completed, ms_played) values(?, ?, ?, ?, ?)
-                on conflict(user_id, track_id, played_at) do update set ms_played = max(ms_played, excluded.ms_played), completed = max(completed, excluded.completed)""",
-                yo(), sid, i_of(items[i], "playedAt", 0), items[i]["completed"] == true ? 1 : 0, i_of(items[i], "msPlayed", 0))
+            string ctx = s_of(items[i], "context", "")
+            if len(ctx) > 200:
+                ctx = ""
+            await sqlite.exec("""insert into plays(user_id, track_id, played_at, completed, ms_played, context) values(?, ?, ?, ?, ?, ?)
+                on conflict(user_id, track_id, played_at) do update set ms_played = max(ms_played, excluded.ms_played), completed = max(completed, excluded.completed),
+                    context = case when excluded.context != '' then excluded.context else context end""",
+                yo(), sid, i_of(items[i], "playedAt", 0), items[i]["completed"] == true ? 1 : 0, i_of(items[i], "msPlayed", 0), ctx)
             guardadas = guardadas + 1
         return { "stored": guardadas }
 
     # Mis escuchas posteriores a `since` (90 días como mucho), con lo necesario para casarlas en el cliente
     get endpoint("/plays", int since = 0):
         List<Json> r = await sqlite.query("""
-            select t.id, t.title_norm, t.artist_norm, t.duration_ms, p.played_at, p.completed, p.ms_played
+            select t.id, t.title_norm, t.artist_norm, t.duration_ms, p.played_at, p.completed, p.ms_played, p.context
             from plays p join tracks t on t.id = p.track_id
             where p.user_id = ? and p.played_at > max(?, unixepoch() - 7776000)
             order by p.played_at limit 2000""", yo(), since)
@@ -1016,7 +1023,7 @@ group("/api"):
         for int i in range(0, len(r)):
             out.add({ "id": r[i]["id"], "titleNorm": r[i]["title_norm"], "artistNorm": r[i]["artist_norm"],
                       "durationMs": r[i]["duration_ms"], "playedAt": r[i]["played_at"], "completed": int(r[i]["completed"]) == 1,
-                      "msPlayed": r[i]["ms_played"] })
+                      "msPlayed": r[i]["ms_played"], "context": r[i]["context"] })
         return out
 
     # Favorita (o no) por identidad: la pista del cliente puede tener otro id que la del servidor

@@ -281,6 +281,10 @@ fn void db_init():
     # Pistas que el servidor común tiene (se anotan al comprobarlo): el indicador "en streaming".
     # Fuera de las migraciones numeradas: `if not exists` la crea también en bases ya migradas.
     await sqlite.exec("create table if not exists server_tracks(track_id text primary key)")
+    # Géneros del artista según MusicBrainz ("alternative rock, art rock"), para el resumen del
+    # año. NULL = sin mirar todavía; '' = mirado y sin géneros (musicbrainz.lux, mb_generos_tick).
+    if len(await sqlite.query("select 1 from pragma_table_info('artists') where name = 'genres'")) == 0:
+        await sqlite.exec("alter table artists add column genres text")
     # Al abrir la app no se sigue sonando: se restaura EN PAUSA en la última
     # posición conocida, como el original.
     await sqlite.exec("update player_state set status = 'paused' where id = 1 and status = 'playing'")

@@ -305,3 +305,17 @@ fn void srv_baja(string tid):
     if len(f) > 0:
         srv("POST", "/library/remove", { "id": tid, "titleNorm": jstr(f[0]["title_norm"], ""),
             "artistNorm": jstr(f[0]["artist_norm"], ""), "durationMs": jint(f[0]["duration_ms"], 0) })
+
+# Pista con audio en este equipo (importada o editada a mano): la aporta al servidor si
+# aún no la tiene (y la subida está permitida) y la da de alta en mi nube, para que mis
+# otros equipos la vean. Sin servidor no hace nada.
+fn void srv_aportar(string tid, string titulo, string artista, string album):
+    if not srv_activo():
+        return
+    if ajuste("server_upload", "1") == "1" and srv_id_de(tid) == "":
+        List<Json> af = await sqlite.query("select rel_path, format, duration_ms from audio_files where track_id = ?", tid)
+        if len(af) > 0:
+            string ruta = ruta_audio_abs(jstr(af[0]["rel_path"], ""))
+            if os.is_file(ruta):
+                srv_poner(tid, ruta, jstr(af[0]["format"], "opus"), titulo, artista, album, jint(af[0]["duration_ms"], 0))
+    srv_alta(tid)
