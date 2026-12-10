@@ -612,7 +612,8 @@ fn Json cmd_search_query(Json args):
     Json remote = { "state": "notAttempted" }
     # `noRemote`: la repetición de una consulta cuando el catálogo ya contestó
     # (sin esto, si el catálogo no encontró nada, se volvería a preguntar en bucle).
-    if len(rows) > 0 or len(albums_out) > 0 or jget(args, "noRemote") == true:
+    # una URL de YouTube no es texto de búsqueda para el catálogo: la resuelve la sección web
+    if len(rows) > 0 or len(albums_out) > 0 or jget(args, "noRemote") == true or video_id_de_url(q) != "":
         remote = { "state": "notAttempted" }
     else:
         remote = { "state": "loading" }
