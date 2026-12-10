@@ -142,18 +142,24 @@ fn List<Json> yt_web_puntuados(string consulta, int limite):
     # texto de la URL no se parece al título y el umbral lo tiraría).
     string vid_url = video_id_de_url(consulta.trim())
     if vid_url != "":
-        List<Json> por_id = yt_web_candidatos(vid_url, 5)
-        for int i in range(0, len(por_id)):
-            Json c = por_id[i]
-            if jstr(c["video_id"], "") == vid_url:
-                return [{
-                    "id": vid_url,
-                    "title": jstr(c["title"], ""),
-                    "artistDisplay": jstr(c["channel"], ""),
-                    "durationMs": jint(c["duration_ms"], 0),
-                    "viewCount": jint(c["view_count"], 0)
-                }]
-        return []
+        # el buscador no devuelve un vídeo por su id: se pide al endpoint player (videoDetails)
+        Json? r = innertube_post("https://www.youtube.com/youtubei/v1/player", {
+            "context": { "client": contexto_web() },
+            "videoId": vid_url
+        })
+        if r == null:
+            return []
+        Json d = jget(r, "videoDetails")
+        int ms = int(jstr(jget(d, "lengthSeconds"), "0")) * 1000
+        if jstr(jget(d, "videoId"), "") != vid_url or ms <= 0:
+            return []
+        return [{
+            "id": vid_url,
+            "title": jstr(jget(d, "title"), ""),
+            "artistDisplay": jstr(jget(d, "author"), ""),
+            "durationMs": ms,
+            "viewCount": int(jstr(jget(d, "viewCount"), "0"))
+        }]
     string consulta_norm = normalizar(consulta)
     List<Json> candidatos = yt_web_candidatos(consulta, limite * 3)
     List<Json> puntuados = []
