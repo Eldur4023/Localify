@@ -126,7 +126,8 @@ ok "repetir no duplica" "$(sqlite3 $DB2 "select count(*) from tracks where title
 # quitar una canción en el equipo 1 -> llega al 2
 inv playlist_remove_entries "{\"playlistId\":\"$PA\",\"entryIds\":[\"$EID\"]}" >/dev/null; poll
 ok "quitar canción se propaga al servidor" "$(curl -s -H "Authorization: Bearer $TA" $B/playlists/$SID | grep -o '"tracks":\[[^]]*\]')" '"tracks":[]'
-poll 8796; sleep 0.5; poll 8796
+# el tick del equipo 2 llega cuando llega: se espera a que aparezca (hasta ~10 s)
+for i in $(seq 20); do [ "$(sqlite3 $DB2 "select count(*) from playlist_items pi join playlists p on p.id=pi.playlist_id where p.name='Auto 2'")" = 0 ] && break; sleep 0.5; done
 ok "y llega al equipo 2" "$(sqlite3 $DB2 "select count(*) from playlist_items pi join playlists p on p.id=pi.playlist_id where p.name='Auto 2'")" 0
 # borrar la playlist en el equipo 1 -> desaparece en el 2
 inv playlist_delete "{\"playlistId\":\"$PA\"}" >/dev/null; poll
@@ -136,6 +137,21 @@ state2=$(curl -s -H "Authorization: Bearer $TA" $B/playlist-tombstones); ok "que
 inv2 server_pull >/dev/null
 ok "y se borra en el equipo 2 (no se vuelve a crear)" "$(sqlite3 $DB2 "select count(*) from playlists where name='Auto 2'")" 0
 ok "ni resucita en el servidor" "$(curl -s -H "Authorization: Bearer $TA" $B/playlists | grep -c '"name":"Auto 2"')" 0
+
+# ── servidor reinstalado en la misma dirección (otro código): los ids de playlist viejos ya son de
+# otras playlists. Al volver a vincular no se mezclan nombres/canciones ni se duplican.
+PX=$(sqlite3 $DB "select id from playlists where name='x'")
+kill $P1; wait $P1 2>/dev/null; rm -rf $W/srv/data
+(cd $W/srv && SERVERIFY_CODE=def456 JWT_SECRET=e2e-secret-0123456789 exec $LUX server.lux --port 8794 >>$W/srv.log 2>&1) & P1=$!
+for i in $(seq 60); do curl -sf localhost:8794/api/info >/dev/null && break; sleep 0.3; done
+TZ=$(curl -s -X POST -H 'content-type: application/json' -d '{"code":"def456","deviceId":"seed0001","name":"Seed","platform":"test"}' $B/pair | sed 's/.*"token":"\([^"]*\)".*/\1/')
+for n in Z1 Z2 Z3; do curl -s -X POST -H "Authorization: Bearer $TZ" -H 'content-type: application/json' -d "{\"name\":\"$n\"}" $B/playlists >/dev/null; done
+ok "revincular con el servidor nuevo" "$(inv server_connect '{"host":"127.0.0.1","port":8794,"code":"def456"}')" '"paired":true'
+poll; poll
+ok "mi playlist conserva su nombre" "$(sqlite3 $DB "select name from playlists where id='$PX'")" x
+ok "las del servidor llegan aparte" "$(sqlite3 $DB "select count(*) from playlists where name in ('Z1','Z2','Z3')")" 3
+ok "sin duplicados" "$(sqlite3 $DB "select count(*) from playlists where name='x'")" 1
+ok "y se sube al servidor nuevo" "$(curl -s -H "Authorization: Bearer $TZ" $B/playlists)" '"name":"x"'
 
 ok "desvincular" "$(inv server_disconnect; inv server_status)" '"paired":false'
 ok "servidor caído no rompe la búsqueda" "$(kill $P1; sleep 0.5; inv search_query '{"q":"yellow"}')" '"queryId"'

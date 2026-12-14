@@ -72,6 +72,12 @@ fn Json cmd_servidor(string cmd, Json args):
         if r["status"] != 201:
             return srv_fallo(r)
         ajuste_poner("server_token", jstr(r["body"]["token"], ""))
+        # mismo host y puerto pero otro código = servidor reinstalado: sus ids de playlist ya no son
+        # los de antes y los enlaces viejos apuntarían a otras playlists. Se vuelven a casar por nombre.
+        string huella_srv = hash.sha256(codigo)
+        if huella_srv != ajuste("server_code_id", ""):
+            olvidar_enlaces()
+            ajuste_poner("server_code_id", huella_srv)
         state.remove("srv_caido")
         state.remove("sync_rev")
         state.remove("srv_rec")

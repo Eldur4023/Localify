@@ -285,7 +285,7 @@ fn void escribir_pistas(int pid, List<Json> pistas):
     await sqlite.exec("delete from playlist_tracks where playlist_id = ?", pid)
     for int i in range(0, len(pistas)):
         insertar_pista(pid, pistas[i])
-    await sqlite.exec("update playlists set updated_at = unixepoch() where id = ?", pid)
+    await sqlite.exec("update playlists set updated_at = max(unixepoch(), updated_at + 1) where id = ?", pid)
 
 fn Json playlist_resumen(Json p):
     string portada = "./data/pcovers/" + str(p["id"]) + ".jpg"
@@ -872,7 +872,7 @@ group("/api"):
     put endpoint("/playlists/:id", int id, Json b):
         if len(await sqlite.query("select 1 from playlists where id = ?", id)) == 0:
             return status(404)
-        await sqlite.exec("update playlists set name = coalesce(nullif(?, ''), name), description = ?, updated_at = unixepoch() where id = ?",
+        await sqlite.exec("update playlists set name = coalesce(nullif(?, ''), name), description = ?, updated_at = max(unixepoch(), updated_at + 1) where id = ?",
             s_of(b, "name", "").trim(), s_of(b, "description", ""), id)
         if b["tracks"] != null:
             escribir_pistas(id, b["tracks"])
