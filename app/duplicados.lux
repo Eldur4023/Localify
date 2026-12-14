@@ -59,7 +59,7 @@ fn void fusionar_pistas(string keep, string drop):
             await sqlite.exec("update audio_files set track_id = ? where track_id = ?", keep, drop)
             await sqlite.exec("delete from download_jobs where track_id = ?", keep)
         else:
-            os.remove_file(ruta_audio_abs(jstr(audio[0]["rel_path"], "")))
+            borrar_audio_pista(drop)
     # reproductor y colas (los ids van entre comillas dentro del JSON)
     string a = "\"" + drop + "\""
     string b = "\"" + keep + "\""
@@ -72,6 +72,8 @@ fn void fusionar_pistas(string keep, string drop):
         where id = 1""", drop, keep, a, b, a, b, a, b, a, b, a, b)
     await sqlite.exec("delete from tracks where id = ?", drop)
     await sqlite.commit()
+    # el audio pudo pasar de `drop` a `keep`: su meta.json lo dice
+    escribir_meta_pista(keep)
     log.info("duplicados: " + drop + " fusionada en " + keep)
     tocar_biblioteca()
     tocar_playlists()

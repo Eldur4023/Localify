@@ -29,7 +29,7 @@ namespace {
 bool should_skip(const fs::path& p) {
     for (const auto& part : p) {
         const std::string s = part.string();
-        if (s == ".git" || s == ".DS_Store" || s == "data") return true;
+        if (s == ".git" || s == ".DS_Store" || s == "data" || s == ".lux-native") return true;   // .lux-native: the --native cache of a dev run
     }
     return false;
 }

@@ -2144,3 +2144,33 @@ a.boton { text-decoration: none; }
   user-select: all;
 }
 .servidor__enlace { overflow-wrap: anywhere; user-select: all; flex: 1 1 12rem; }
+
+/* ── Serverify: vincular un equipo y "sonando en…" ── */
+.vincular { display: grid; grid-template-columns: 2fr 1fr; gap: var(--sp-3); max-width: 32rem; }
+.vincular .dialogo__campo:nth-child(3), .vincular .boton, .vincular .ajustes__ayuda { grid-column: 1 / -1; }
+.vincular .boton { justify-self: start; }
+.pb__dispositivo {
+  color: var(--accent);
+  font-size: var(--fs-xs, 0.75rem);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── Editor de audio ── */
+.editor { display: flex; flex-direction: column; gap: var(--sp-3); padding: var(--sp-5); min-height: 0; height: 100%; box-sizing: border-box; }
+.editor__cabecera { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
+.editor__titulo { font-size: var(--fs-2xl); margin: 0; }
+.editor__sub { color: var(--text-subdued); }
+.editor__guardar { display: flex; gap: var(--sp-2); }
+.editor__herramientas { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
+.editor__grupo { display: flex; align-items: center; gap: var(--sp-1); padding: var(--sp-1); background: var(--bg-elevated); border-radius: var(--radius-md); }
+.editor__txt { padding: var(--sp-1) var(--sp-3); font-size: var(--fs-sm); }
+.editor__pista { position: relative; flex: 1; min-height: 180px; display: flex; flex-direction: column; background: var(--bg-elevated); border-radius: var(--radius-md); overflow: hidden; }
+.editor__regla { height: 24px; width: 100%; flex: none; cursor: text; border-bottom: 1px solid var(--border-subtle); }
+.editor__onda { flex: 1; width: 100%; min-height: 0; cursor: text; touch-action: none; }
+.editor__scroll { overflow-x: auto; overflow-y: hidden; height: 14px; }
+.editor__relleno { height: 1px; }
+.editor__pie { display: flex; justify-content: space-between; gap: var(--sp-3); color: var(--text-subdued); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.editor__estado { color: var(--text-base); }
+.editor__ayuda { margin: 0; color: var(--text-muted); font-size: var(--fs-xs); }

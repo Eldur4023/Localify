@@ -1,14 +1,11 @@
 /**
-* Ajustes › Cuenta: todo lo que depende del servidor (perfil, privacidad,
-* sincronización, nube y sesión; invitar y borrar la cuenta, en Servidor), agrupado por tema en vez de
-* apilado en una columna.
-*
-* Con sesión iniciada pide su propio estado (`social.status`); sin ella solo
-* ofrece ir a conectar, que se hace en la pantalla Social.
+* Ajustes › Cuenta: el servidor personal (Serverify). Sin vincular, el formulario para vincular
+* este equipo (dirección, puerto y el código del servidor); vinculado, la conexión, mis equipos
+* (dónde suena la música y cuáles están en línea) y la nube. El perfil vive en la vista Perfil.
 */
-import { social } from "../ipc/client.js";
+import { server } from "../ipc/client.js";
 import { t } from "../i18n/index.js";
-import { textoDeError } from "../ui/publicar-playlist.js";
+import { textoDeError } from "../ui/texto-error.js";
 import { mostrarError } from "../ui/error-overlay.js";
 import { botonIcono, icono } from "../ui/icons.js";
 import { nodo } from "../ui/dom.js";
@@ -20,10 +17,7 @@ export function seccion(titulo, descripcion) {
 	if (descripcion) cab.append(nodo("p", "ajustes__subtitulo", descripcion));
 	const cuerpo = nodo("div", "ajustes__cuerpo");
 	s.append(cab, cuerpo);
-	return {
-		s,
-		cuerpo
-	};
+	return { s, cuerpo };
 }
 /** Fila: título y ayuda a la izquierda, control a la derecha. */
 export function fila(titulo, ayuda, control) {
@@ -67,114 +61,99 @@ export function boton(texto, clase, accion, aviso) {
 	})());
 	return b;
 }
-function avatar(u) {
-	const a = nodo("span", "perfil__avatar perfil__avatar--media", (u.displayName || u.username || "?").slice(0, 1).toUpperCase());
-	if (u.hasAvatar) {
-		const img = nodo("img");
-		img.alt = "";
-		img.src = `/api/social/img/avatar/${encodeURIComponent(u.username)}?v=${Date.now()}`;
-		img.addEventListener("load", () => a.replaceChildren(img));
-		img.addEventListener("error", () => img.remove());
-	}
-	return a;
+function campoTexto(etiqueta, valor, opciones = {}) {
+	const l = nodo("label", "dialogo__campo");
+	const i = nodo("input", "dialogo__input");
+	i.value = valor ?? "";
+	Object.assign(i, opciones);
+	l.append(nodo("span", "", etiqueta), i);
+	return { l, i };
 }
 /** "visto hace 5 min" */
 function haceTiempo(s) {
 	const n = s < 3600 ? Math.max(1, Math.round(s / 60)) : s < 86400 ? Math.round(s / 3600) : Math.round(s / 86400);
-	return t("social.seen_ago", { time: `${n} ${s < 3600 ? "min" : s < 86400 ? "h" : "d"}` });
+	return t("devices.seen_ago", { time: `${n} ${s < 3600 ? "min" : s < 86400 ? "h" : "d"}` });
 }
-function enlace(destino, texto, clase) {
-	const a = nodo("a", clase, texto);
-	a.href = destino;
-	return a;
-}
-/** Sin servidor o sin sesión: una sola tarjeta que lleva a conectar. */
-function sinSesion(panel, estado) {
-	const { s, cuerpo } = seccion(t("account.title"));
-	const ayuda = estado?.serverVersion ? t("error.server_version_detail", { server: estado.serverVersion, app: estado.appVersion }) : t("account.disconnected_help");
-	cuerpo.append(fila(t("account.disconnected"), ayuda, enlace("#/social", t("account.connect"), "boton")));
-	panel.append(s);
-}
-function seccionPerfil(u, estado) {
-	const { s, cuerpo } = seccion(t("account.profile"));
-	const cab = nodo("div", "cuenta__perfil");
-	const texto = nodo("div", "cuenta__perfil-texto");
-	texto.append(nodo("strong", "", u.displayName || u.username), nodo("span", "", `@${u.username} · ${estado.host}:${estado.port}`));
-	const acciones = nodo("div", "cuenta__perfil-acciones");
-	acciones.append(enlace("#/social/me", t("account.view_profile"), "boton"));
-	cab.append(avatar(u), texto, acciones);
-	cuerpo.append(cab);
+/**
+* Formulario para vincular este equipo a un servidor. `alVincular` se llama al conseguirlo.
+* Lo usan esta pestaña y la vista Perfil.
+*/
+export function formularioVinculo(estado, alVincular) {
+	const { s, cuerpo } = seccion(t("server.pair_title"), t("server.pair_help"));
+	const form = nodo("form", "vincular");
+	const host = campoTexto(t("server.host"), estado?.host, { placeholder: "192.168.1.10", required: true, autocomplete: "off" });
+	const puerto = campoTexto(t("server.port"), String(estado?.port || 8787), { type: "number", min: 1, max: 65535, required: true });
+	const codigo = campoTexto(t("server.code"), "", { required: true, autocomplete: "off", spellcheck: false });
+	const aviso = nodo("p", "ajustes__ayuda ajustes__ayuda--aviso");
+	if (estado?.serverVersion) aviso.textContent = t("error.server_version_detail", { server: estado.serverVersion, app: estado.appVersion });
+	const enviar = nodo("button", "boton", t("server.pair"));
+	enviar.type = "submit";
+	form.append(host.l, puerto.l, codigo.l, enviar, aviso);
+	form.addEventListener("submit", (e) => {
+		e.preventDefault();
+		void (async () => {
+			enviar.disabled = true;
+			aviso.textContent = t("server.pairing");
+			try {
+				await server.connect(host.i.value.trim(), Number(puerto.i.value), codigo.i.value.trim());
+				aviso.textContent = "";
+				alVincular();
+			} catch (err) {
+				aviso.textContent = textoDeError(err);
+			}
+			enviar.disabled = false;
+		})();
+	});
+	cuerpo.append(form);
 	return s;
 }
-function seccionPrivacidad(u, estado) {
-	const { s, cuerpo } = seccion(t("social.privacy"), t("account.privacy_help"));
-	cuerpo.append(filaInterruptor(t("social.presence"), t("social.presence_help"), estado.presence !== false, async (v) => {
-		await social.setPresence(v);
-		estado.presence = v;
-	}));
-	// El servidor no calcula ni envía lo que se oculta
-	const ocultas = new Set((u.hide ?? "").split(",").filter(Boolean));
-	for (const [clave, texto] of [["top", "show_top"], ["time", "show_time"], ["library", "show_library"]]) {
-		cuerpo.append(filaInterruptor(t(`social.${texto}`), t(`social.${texto}_help`), !ocultas.has(clave), async (v) => {
-			if (v) ocultas.delete(clave); else ocultas.add(clave);
-			await social.setPrivacy([...ocultas]);
-			u.hide = [...ocultas].join(",");
-		}));
-	}
+function seccionConexion(estado, recargar) {
+	const { s, cuerpo } = seccion(t("server.title"));
+	const conexion = estado.reachable ? t("server.connected") : t("server.unreachable");
+	const punto = nodo("span", `social__equipo-icono${estado.reachable ? " is-linea" : ""}`);
+	punto.append(icono("cloud", 20));
+	const f = fila(`${estado.host}:${estado.port}`, conexion, punto);
+	const nombre = nodo("input", "dialogo__input");
+	nombre.value = estado.deviceName;
+	nombre.maxLength = 60;
+	nombre.setAttribute("aria-label", t("devices.this_name"));
+	nombre.addEventListener("change", () => void server.renameDevice(nombre.value.trim() || estado.deviceName).catch((e) => mostrarError(t("error.internal"), textoDeError(e))));
+	cuerpo.append(f, fila(t("devices.this_name"), t("devices.this_name_help"), nombre), fila(t("server.disconnect"), t("server.disconnect_help"), boton(t("server.disconnect"), "boton--peligro", async () => {
+		await server.disconnect();
+		recargar();
+	})));
 	return s;
 }
-async function seccionSincronizacion() {
-	const { s, cuerpo } = seccion(t("social.sync_title"), t("social.sync_help"));
+async function seccionEquipos() {
+	const { s, cuerpo } = seccion(t("devices.title"), t("devices.help"));
 	let info;
 	try {
-		info = await social.syncStatus();
-	} catch {
-		info = {
-			enabled: false,
-			mode: "both",
-			deviceId: "",
-			devices: []
-		};
+		info = await server.devices();
+	} catch (e) {
+		cuerpo.append(nodo("p", "ajustes__ayuda ajustes__ayuda--aviso", textoDeError(e)));
+		return s;
 	}
 	const pintarCuerpo = () => {
 		cuerpo.replaceChildren();
-		cuerpo.append(filaInterruptor(t("social.sync_enable"), "", info.enabled, async (v) => {
-			await social.setSync({ enabled: v });
-			// el móvil necesita el servicio en primer plano para seguir sincronizado en segundo plano
-			if (v) globalThis.AndroidBridge?.startPlayback?.();
-			info = await social.syncStatus();
-			pintarCuerpo();
-		}));
-		if (info.enabled) {
-			const modos = nodo("div", "social__modos");
-			for (const [clave, titulo, ayuda] of [
-				["both", t("social.sync_both"), t("social.sync_both_help")],
-				["here", t("social.sync_here"), t("social.sync_here_help")]
-			]) {
-				const b = nodo("button", `social__modo${info.mode === clave ? " is-activo" : ""}`);
-				b.type = "button";
-				b.append(nodo("strong", "", titulo), nodo("span", "social__sub", ayuda));
-				b.addEventListener("click", () => void social.setSync({ mode: clave }).then(() => {
-					info.mode = clave;
-					pintarCuerpo();
-				}).catch((e) => mostrarError(t("error.internal"), textoDeError(e))));
-				modos.append(b);
-			}
-			cuerpo.append(modos);
-		}
-		cuerpo.append(nodo("h4", "social__subtitulo", t("social.devices")));
-		if (info.devices.length === 0) cuerpo.append(nodo("p", "social__sub", t("social.no_devices")));
 		for (const d of info.devices) {
 			const este = d.deviceId === info.deviceId;
-			const enLinea = este ? info.enabled : d.agoS < 150;
 			const f = nodo("div", "social__equipo");
-			const ico = nodo("span", `social__equipo-icono${enLinea ? " is-linea" : ""}`);
+			const ico = nodo("span", `social__equipo-icono${d.online ? " is-linea" : ""}`);
 			ico.append(icono(d.platform === "android" ? "smartphone" : "monitor", 20));
 			const texto = nodo("span", "social__texto");
-			texto.append(nodo("strong", "", este ? `${d.name || t("social.this_device")} · ${t("social.this_device")}` : d.name || d.deviceId), nodo("span", "social__sub", enLinea ? t("social.online") : haceTiempo(d.agoS)));
+			const nombre = este ? `${d.name || t("devices.this")} · ${t("devices.this")}` : d.name || d.deviceId;
+			const sub = d.active ? t("devices.playing_here") : d.online ? t("devices.online") : haceTiempo(d.agoS);
+			texto.append(nodo("strong", "", nombre), nodo("span", "social__sub", sub));
 			f.append(ico, texto);
+			if (d.online && !d.active) {
+				f.append(boton(t("devices.play_there"), "boton--sutil", async () => {
+					await server.transfer(d.deviceId);
+					info = await server.devices();
+					pintarCuerpo();
+				}));
+			}
 			if (!este) {
-				f.append(botonIcono("trash", t("social.remove_device"), () => void social.removeDevice(d.deviceId).then(() => {
+				f.append(botonIcono("trash", t("devices.remove"), () => void server.removeDevice(d.deviceId).then(() => {
 					info.devices = info.devices.filter((x) => x.deviceId !== d.deviceId);
 					pintarCuerpo();
 				}).catch((e) => mostrarError(t("error.internal"), textoDeError(e))), { tamano: 18 }));
@@ -186,37 +165,30 @@ async function seccionSincronizacion() {
 	return s;
 }
 function seccionNube(estado) {
-	const { s, cuerpo } = seccion(t("social.cloud_title"), t("account.cloud_help"));
-	cuerpo.append(filaInterruptor(t("social.upload"), t("social.upload_help"), estado.upload, async (v) => {
-		await social.setUpload(v);
+	const { s, cuerpo } = seccion(t("server.cloud_title"), t("server.cloud_help"));
+	cuerpo.append(filaInterruptor(t("server.upload"), t("server.upload_help"), estado.upload, async (v) => {
+		await server.setUpload(v);
 		estado.upload = v;
 	}));
-	cuerpo.append(filaInterruptor(t("social.stream"), t("social.stream_help"), estado.stream, async (v) => {
-		await social.setStream(v);
+	cuerpo.append(filaInterruptor(t("server.stream"), t("server.stream_help"), estado.stream, async (v) => {
+		await server.setStream(v);
 		estado.stream = v;
 	}));
 	const aviso = nodo("p", "ajustes__ayuda");
 	const acciones = nodo("div", "ajustes__acciones");
-	acciones.append(boton(t("social.cloud_pull"), "boton--sutil", async () => {
-		aviso.textContent = t("social.pulling");
-		const r = await social.pull();
-		aviso.textContent = t("social.cloud_result", {
-			had: r.alreadyHad,
-			queued: r.queued,
-			playlists: r.playlists
-		});
-	}, aviso), boton(t("social.contribute_library_run"), "boton--sutil", async () => {
+	acciones.append(boton(t("server.cloud_pull"), "boton--sutil", async () => {
+		aviso.textContent = t("server.pulling");
+		const r = await server.pull();
+		aviso.textContent = t("server.cloud_result", { had: r.alreadyHad, queued: r.queued, playlists: r.playlists });
+	}, aviso), boton(t("server.contribute"), "boton--sutil", async () => {
 		let desde = 0;
 		let subidas = 0;
 		let existentes = 0;
 		for (;;) {
-			const r = await social.syncLibrary(desde);
+			const r = await server.syncLibrary(desde);
 			subidas += r.uploaded;
 			existentes += r.alreadyThere;
-			aviso.textContent = t("social.contribute_progress", {
-				uploaded: subidas,
-				existing: existentes
-			});
+			aviso.textContent = t("server.contribute_progress", { uploaded: subidas, existing: existentes });
 			if (r.done) break;
 			desde = r.next;
 		}
@@ -224,34 +196,23 @@ function seccionNube(estado) {
 	cuerpo.append(acciones, aviso);
 	return s;
 }
-function seccionSesion(estado, recargar) {
-	const { s, cuerpo } = seccion(t("social.session"));
-	cuerpo.append(fila(t("social.logout"), t("account.logout_help"), boton(t("social.logout"), "boton--sutil", async () => {
-		await social.logout();
-		recargar();
-	})), fila(t("social.disconnect"), t("account.disconnect_help", { server: `${estado.host}:${estado.port}` }), boton(t("social.disconnect"), "boton--peligro", async () => {
-		await social.disconnect();
-		recargar();
-	})));
-	return s;
-}
-/** Pinta la pestaña en `panel`. `recargar` vuelve a pintarla (tras cerrar sesión). */
+/** Pinta la pestaña en `panel`. `recargar` vuelve a pintarla (tras vincular o desvincular). */
 export async function pintarCuenta(panel, recargar) {
 	let estado;
 	try {
-		estado = await social.status();
+		estado = await server.status();
 	} catch (e) {
 		panel.append(nodo("p", "ajustes__ayuda ajustes__ayuda--aviso", textoDeError(e)));
 		return;
 	}
-	if (!estado.host || !estado.reachable || !estado.loggedIn) {
-		sinSesion(panel, estado);
+	if (!estado.host || !estado.paired) {
+		panel.append(formularioVinculo(estado, recargar));
 		return;
 	}
-	try {
-		const u = await social.user(estado.username);
-		panel.append(seccionPerfil(u, estado), seccionPrivacidad(u, estado), await seccionSincronizacion(), seccionNube(estado), seccionSesion(estado, recargar));
-	} catch (e) {
-		panel.append(nodo("p", "ajustes__ayuda ajustes__ayuda--aviso", textoDeError(e)));
+	panel.append(seccionConexion(estado, recargar));
+	if (!estado.reachable) {
+		if (estado.serverVersion) panel.append(nodo("p", "ajustes__ayuda ajustes__ayuda--aviso", t("error.server_version_detail", { server: estado.serverVersion, app: estado.appVersion })));
+		return;
 	}
+	panel.append(await seccionEquipos(), seccionNube(estado));
 }

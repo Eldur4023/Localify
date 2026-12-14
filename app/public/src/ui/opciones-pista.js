@@ -3,6 +3,9 @@ import { t } from "../i18n/index.js";
 import { confirmar, pedirTexto } from "./dialogo.js";
 import { editarPista } from "./editar-pista.js";
 import { elegirCandidato } from "./reasignar-metadatos.js";
+/** El editor de audio es solo de escritorio (en el móvil no hay ffmpeg ni pantalla para él). */
+let escritorio = false;
+void fetch("/api/capabilities").then((r) => r.json()).then((c) => { escritorio = !c.mobile; }).catch(() => {});
 /** Longitud máxima del nombre de una playlist, la misma que acepta el backend. */
 const MAX_NOMBRE = 100;
 /**
@@ -143,6 +146,14 @@ export function opcionesDePista(pista, ctx) {
 				// así que preguntar sería un paso de más para algo reversible.
 				await library.deleteDownload(pista.id);
 				ctx.alCambiar?.();
+			}
+		});
+		if (escritorio) menu.push({
+			clave: "edit_audio",
+			etiqueta: t("menu.edit_audio"),
+			icono: "wave",
+			ejecutar: () => {
+				globalThis.location.hash = `#/editor/${encodeURIComponent(pista.id)}`;
 			}
 		});
 	}

@@ -579,15 +579,16 @@ fn void finalizar(string tid):
     if copiar:
         ext_final = codec == "opus" ? "opus" : "m4a"
 
-    string shard = shard_de(tid)
+    # una carpeta por canción (carpetas.lux): la que ya tenga (re-descarga) o "Artista/Título"
     garantizar_biblioteca()
-    string dir_destino = os.path_join(biblioteca_raiz(), "audio", shard)
+    string dir_rel = carpeta_para_pista(tid, artista, titulo)
+    string dir_destino = os.path_join(biblioteca_raiz(), dir_rel)
     os.make_dir(dir_destino)
     # sin ffmpeg (móvil sin servidor) el crudo se queda con su contenedor
     if not hay_binario("ffmpeg") and not ya_mp3:
         ext_final = (ext == "opus" or ext == "m4a") ? ext : (origen.ends_with(".m4a") ? "m4a" : "webm")
-    string destino_abs = os.path_join(dir_destino, tid + "." + ext_final)
-    string rel = "audio/" + shard + "/" + tid + "." + ext_final
+    string destino_abs = os.path_join(dir_destino, "audio." + ext_final)
+    string rel = dir_rel + "/audio." + ext_final
 
     # Portada para incrustar: la del álbum si ya está en la caché; si no,
     # se descarga una vez (cover_url del álbum o miniatura del vídeo).
@@ -655,8 +656,8 @@ fn void finalizar(string tid):
                 os.remove_file(destino_abs)
                 copiar = false
                 ext_final = "mp3"
-                destino_abs = os.path_join(dir_destino, tid + ".mp3")
-                rel = "audio/" + shard + "/" + tid + ".mp3"
+                destino_abs = os.path_join(dir_destino, "audio.mp3")
+                rel = dir_rel + "/audio.mp3"
         if not copiar:
             List<string> args = ["-y", "-i", origen]
             if portada != "":
@@ -714,12 +715,16 @@ fn void finalizar(string tid):
     if ffprobe_disponible() and esperado_ms > 0 and duracion_real_ms > 0:
         int dif = duracion_real_ms - esperado_ms
         if dif < 0:
-            dif = -dif
+            dif = 0 - dif
         if dif > 2000:
             os.remove_file(destino_abs)
             await sqlite.exec("update download_jobs set state = 'failed', last_error = 'verify.duration_mismatch', updated_at = unixepoch() where track_id = ?", tid)
             return
 
+    # el audio anterior de esta pista en otro sitio (formato antiguo audio/<xx>/): fuera
+    List<Json> previo = await sqlite.query("select rel_path from audio_files where track_id = ?", tid)
+    if len(previo) > 0 and jstr(previo[0]["rel_path"], "") != rel and jstr(previo[0]["rel_path"], "").starts_with("audio/"):
+        os.remove_file(ruta_audio_abs(jstr(previo[0]["rel_path"], "")))
     await sqlite.exec("""
         insert into audio_files(track_id, rel_path, format, codec, size_bytes, duration_ms, source, youtube_id, verified_at)
         values(?, ?, ?, ?, ?, ?, 'youtube', ?, unixepoch())
@@ -728,6 +733,17 @@ fn void finalizar(string tid):
             youtube_id = excluded.youtube_id, verified_at = excluded.verified_at
         """, tid, rel, ext_final, ext_final == "m4a" ? "aac" : ext_final, os.file_size(destino_abs), duracion_real_ms > 0 ? duracion_real_ms : null,
         seleccionar_youtube_id(tid))
+    # una re-descarga en otro formato deja el audio viejo al lado: fuera
+    List<string> formatos = ["opus", "m4a", "mp3", "webm", "ogg", "flac", "wav"]
+    for int i in range(0, len(formatos)):
+        if formatos[i] != ext_final:
+            os.remove_file(os.path_join(dir_destino, "audio." + formatos[i]))
+    # vino del servidor: su versión del audio y sus portadas
+    if state.get("srvdl:" + tid, "") != "":
+        await sqlite.exec("update audio_files set srv_rev = ? where track_id = ?", int(state.get("srvrev:" + tid, "0")), tid)
+        srv_bajar_portadas(tid)
+    escribir_meta_pista(tid)
+    poner_portadas_carpeta(tid, true)
 
     consolidar(tid)
     srv_subir(tid, destino_abs, ext_final, titulo, artista, album, duracion_real_ms > 0 ? duracion_real_ms : esperado_ms)
@@ -736,7 +752,7 @@ fn void finalizar(string tid):
     # streaming: si el servidor ya la tiene (la subida de arriba o de otro), no se queda copia local
     state.remove("srvno:" + tid)
     if srv_stream() and srv_id_cache(tid) != "":
-        os.remove_file(destino_abs)
+        borrar_audio_pista(tid)
         await sqlite.exec("delete from audio_files where track_id = ?", tid)
 
     os.remove_file(origen)

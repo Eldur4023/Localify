@@ -1,0 +1,325 @@
+# carpetas.lux — Una carpeta por canción en la biblioteca, legible desde fuera de la app:
+#
+#   <raíz>/<Artista>/<Título>/
+#       audio.<ext>          el audio, tal cual (opus, m4a, mp3...)
+#       meta.json            lo necesario para reconstruir la pista sin la base de datos
+#       cover.jpg            la portada "de verdad" (álbum o la puesta a mano), normalmente cuadrada
+#       thumb-16x9.jpg       la miniatura del vídeo, si la canción viene de YouTube
+#       cover-<formato>-<ancho>.jpg   variantes ya recortadas (ver VARIANTES)
+#
+# audio_files.rel_path apunta a <Artista>/<Título>/audio.<ext>. Las bibliotecas antiguas
+# (audio/<xx>/<id>.<ext>) se pasan a este formato poco a poco en segundo plano
+# (carpetas_migrar_tick). La misma estructura usa el servidor (server/server.lux).
+
+# Formatos de portada que se generan: [nombre, ancho, alto]
+fn List<List<string>> variantes_portada():
+    return [["1x1-128", "128", "128"], ["1x1-512", "512", "512"], ["16x9-640", "640", "360"],
+            ["16x9-1280", "1280", "720"], ["4x3-640", "640", "480"]]
+
+fn bool variante_valida(string v):
+    List<List<string>> vs = variantes_portada()
+    for int i in range(0, len(vs)):
+        if vs[i][0] == v:
+            return true
+    return false
+
+# Un trozo de ruta legible: sin separadores ni caracteres que Windows/Android no admiten, sin
+# puntos ni espacios en los extremos, y sin chocar con las carpetas propias de la biblioteca.
+fn string carpeta_segura(string s, string def):
+    string malos = "/\\:*?\"<>|\n\r\t"
+    string out = ""
+    for int i in range(0, len(s)):
+        string c = s.slice(i, i + 1)
+        out += malos.contains(c) ? "_" : c
+    out = out.trim()
+    while out.starts_with(".") or out.ends_with("."):
+        out = out.starts_with(".") ? out.slice(1, len(out)) : out.slice(0, len(out) - 1)
+        out = out.trim()
+    if len(out) > 80:
+        out = out.slice(0, 80).trim()
+    if out == "":
+        return def
+    if ["audio", "covers", "data"].contains(out.lower()):
+        return out + " _"
+    return out
+
+# Carpeta (relativa a la raíz) de una pista con audio en el formato de carpetas; "" si no tiene
+# audio o aún está en el formato antiguo (audio/<xx>/...).
+fn string carpeta_rel_de(string tid):
+    List<Json> f = await sqlite.query("select rel_path from audio_files where track_id = ?", tid)
+    if len(f) == 0:
+        return ""
+    string rel = jstr(f[0]["rel_path"], "")
+    if rel.starts_with("audio/") or not rel.contains("/"):
+        return ""
+    return os.path_dirname(rel)
+
+fn string carpeta_abs_de(string tid):
+    string rel = carpeta_rel_de(tid)
+    return rel == "" ? "" : os.path_join(biblioteca_raiz(), rel)
+
+# ¿Es `dir` (absoluta) la carpeta de la pista `tid`? (su meta.json lo dice)
+fn bool carpeta_es_de(string dir, string tid):
+    string m = os.path_join(dir, "meta.json")
+    if not os.is_file(m):
+        return false
+    Json? j = parse_json(await os.read_file(m))
+    return j != null and jstr(j["id"], "") == tid
+
+# Carpeta para el audio de una pista: la que ya tiene, o una nueva "Artista/Título" libre
+# (" (2)", " (3)"... si la ocupa otra canción).
+fn string carpeta_para_pista(string tid, string artista, string titulo):
+    string ya = carpeta_rel_de(tid)
+    if ya != "":
+        return ya
+    return carpeta_libre(tid, artista, titulo)
+
+fn string carpeta_libre(string tid, string artista, string titulo):
+    string base = carpeta_segura(artista, "Unknown artist") + "/" + carpeta_segura(titulo, "Untitled")
+    string d = base
+    int n = 2
+    while true:
+        string abs = os.path_join(biblioteca_raiz(), d)
+        if not os.path_exists(abs) or carpeta_es_de(abs, tid):
+            return d
+        d = base + " (" + str(n) + ")"
+        n = n + 1
+    return d
+
+# Quita el audio de una pista del disco: la carpeta entera en el formato nuevo, el fichero suelto
+# en el antiguo. No toca la base de datos.
+fn void borrar_audio_pista(string tid):
+    List<Json> f = await sqlite.query("select rel_path from audio_files where track_id = ?", tid)
+    if len(f) == 0:
+        return
+    string rel = jstr(f[0]["rel_path"], "")
+    string dir = carpeta_rel_de(tid)
+    if dir != "" and carpeta_es_de(os.path_join(biblioteca_raiz(), dir), tid):
+        os.remove_dir(os.path_join(biblioteca_raiz(), dir), true)
+        # la carpeta del artista, si se queda vacía
+        string padre = os.path_dirname(os.path_join(biblioteca_raiz(), dir))
+        List<string>? resto = os.list_dir(padre)
+        if resto != null and len(resto) == 0:
+            os.remove_dir(padre)
+    elif rel != "":
+        os.remove_file(ruta_audio_abs(rel))
+
+# meta.json de la carpeta de una pista
+fn void escribir_meta_pista(string tid):
+    string dir = carpeta_abs_de(tid)
+    if dir == "":
+        return
+    List<Json> f = await sqlite.query("""
+        select t.id, t.title, t.artist_display, t.title_norm, t.artist_norm, t.duration_ms, t.track_number,
+               t.disc_number, t.isrc, t.album_id, coalesce(al.title, '') as album, al.release_date,
+               af.rel_path, af.format, af.source, af.youtube_id, af.srv_rev, t.added_at
+        from tracks t join audio_files af on af.track_id = t.id left join albums al on al.id = t.album_id
+        where t.id = ?""", tid)
+    if len(f) == 0:
+        return
+    Json r = f[0]
+    Json meta = { "id": r["id"], "title": r["title"], "artist": r["artist_display"], "album": r["album"],
+                  "albumId": r["album_id"], "releaseDate": r["release_date"], "trackNumber": r["track_number"],
+                  "discNumber": r["disc_number"], "isrc": r["isrc"], "durationMs": r["duration_ms"],
+                  "titleNorm": r["title_norm"], "artistNorm": r["artist_norm"],
+                  "audio": os.path_basename(jstr(r["rel_path"], "")), "format": r["format"], "source": r["source"],
+                  "youtubeId": r["youtube_id"], "rev": r["srv_rev"], "addedAt": r["added_at"] }
+    await os.write_file(os.path_join(dir, "meta.json"), str(meta))
+
+# Tras cambiar título o artista: la carpeta pasa a llamarse como la canción.
+fn void renombrar_carpeta_pista(string tid):
+    string vieja = carpeta_rel_de(tid)
+    if vieja == "":
+        return
+    List<Json> t = await sqlite.query("select title, artist_display from tracks where id = ?", tid)
+    if len(t) == 0:
+        return
+    string base = carpeta_segura(jstr(t[0]["artist_display"], ""), "Unknown artist") + "/" + carpeta_segura(jstr(t[0]["title"], ""), "Untitled")
+    if vieja == base or vieja.starts_with(base + " ("):
+        escribir_meta_pista(tid)
+        return
+    string nueva = carpeta_libre(tid, jstr(t[0]["artist_display"], ""), jstr(t[0]["title"], ""))
+    string raiz = biblioteca_raiz()
+    try:
+        os.make_dir(os.path_dirname(os.path_join(raiz, nueva)))
+        await os.move(os.path_join(raiz, vieja), os.path_join(raiz, nueva))
+    catch e:
+        log.warn("carpetas: no se pudo renombrar " + vieja + ": " + str(e))
+        return
+    List<Json> f = await sqlite.query("select rel_path from audio_files where track_id = ?", tid)
+    await sqlite.exec("update audio_files set rel_path = ? where track_id = ?", nueva + "/" + os.path_basename(jstr(f[0]["rel_path"], "")), tid)
+    string padre = os.path_dirname(os.path_join(raiz, vieja))
+    List<string>? resto = os.list_dir(padre)
+    if resto != null and len(resto) == 0:
+        os.remove_dir(padre)
+    escribir_meta_pista(tid)
+
+# ─── Portadas de la carpeta ──────────────────────────────────────────────────
+
+# Recorta/escala `origen` a W×H. `relleno`: el origen no tiene esa forma (una portada cuadrada
+# para un 16:9): va entera, centrada sobre una copia ampliada y desenfocada de sí misma.
+fn bool imagen_variante(string origen, string destino, int w, int h, bool relleno):
+    string tam = str(w) + ":" + str(h)
+    string llenar = "scale=" + tam + ":force_original_aspect_ratio=increase,crop=" + tam
+    string filtro = relleno ? "split[a][b];[a]" + llenar + ",boxblur=24:2,eq=brightness=-0.12[f];[b]scale=-2:" + str(h) + "[c];[f][c]overlay=(W-w)/2:0" : llenar
+    Json r = await os.run("ffmpeg", ["-y", "-v", "error", "-i", origen, "-vf", filtro, "-frames:v", "1", "-q:v", "3", destino])
+    return jint(r["status"], 1) == 0 and os.is_file(destino)
+
+# Genera las variantes que falten (o todas con `rehacer`). Las cuadradas salen de cover.jpg (o
+# del centro de la miniatura); las anchas, de la miniatura del vídeo (o de cover.jpg con fondo).
+fn int generar_variantes(string dir, bool rehacer = false):
+    if dir == "" or not hay_binario("ffmpeg"):
+        return 0
+    string cuadrada = os.path_join(dir, "cover.jpg")
+    string ancha = os.path_join(dir, "thumb-16x9.jpg")
+    bool hay_c = os.is_file(cuadrada)
+    bool hay_a = os.is_file(ancha)
+    if not hay_c and not hay_a:
+        return 0
+    int hechas = 0
+    List<List<string>> vs = variantes_portada()
+    for int i in range(0, len(vs)):
+        string destino = os.path_join(dir, "cover-" + vs[i][0] + ".jpg")
+        if os.is_file(destino) and not rehacer:
+            continue
+        int w = int(vs[i][1])
+        int h = int(vs[i][2])
+        bool es_cuadrada = w == h
+        string origen = es_cuadrada ? (hay_c ? cuadrada : ancha) : (hay_a ? ancha : cuadrada)
+        bool relleno = not es_cuadrada and not hay_a
+        if imagen_variante(origen, destino, w, h, relleno):
+            hechas = hechas + 1
+    return hechas
+
+fn void borrar_variantes(string dir):
+    List<List<string>> vs = variantes_portada()
+    for int i in range(0, len(vs)):
+        os.remove_file(os.path_join(dir, "cover-" + vs[i][0] + ".jpg"))
+
+# Completa las portadas de la carpeta de una pista: cover.jpg (la puesta a mano, la del álbum o la
+# que ya estaba en la caché) y thumb-16x9.jpg (miniatura del vídeo). `red` = puede descargar.
+fn void poner_portadas_carpeta(string tid, bool red):
+    string dir = carpeta_abs_de(tid)
+    if dir == "":
+        return
+    string cuadrada = os.path_join(dir, "cover.jpg")
+    if not os.is_file(cuadrada):
+        string propia = os.path_join(covers_dir(), "usercover-" + tid + ".jpg")
+        List<Json> t = await sqlite.query("select album_id from tracks where id = ?", tid)
+        string album_id = len(t) > 0 ? jstr(t[0]["album_id"], "") : ""
+        string de_album = album_id == "" ? "" : os.path_join(covers_dir(), "album-" + album_id + ".jpg")
+        if os.is_file(propia):
+            await os.move(propia, cuadrada)
+        elif de_album != "" and os.is_file(de_album):
+            await os.copy_file(de_album, cuadrada, true)
+        elif red and album_id != "":
+            string? url = portada_album_url(album_id)
+            if url != null:
+                cachear_imagen(url, cuadrada)
+    string ancha = os.path_join(dir, "thumb-16x9.jpg")
+    if not os.is_file(ancha) and red:
+        string yid = youtube_id_de_pista(tid)
+        if yid != "":
+            cachear_imagen(url_miniatura_video(yid), ancha)
+    # sin álbum: la portada de la caché (miniatura o búsqueda) hace de cover.jpg
+    if not os.is_file(cuadrada) and not os.is_file(ancha):
+        string cache = os.path_join(covers_dir(), "track2-" + tid + ".jpg")
+        if os.is_file(cache):
+            await os.copy_file(cache, cuadrada, true)
+    generar_variantes(dir)
+
+# Portada puesta a mano (editor de metadatos o de portadas): pasa a ser cover.jpg y se rehacen las
+# variantes. `formato` = una variante concreta (recortada a mano en la interfaz): solo esa.
+fn bool poner_portada_propia(string tid, string imagen, string formato = ""):
+    string dir = carpeta_abs_de(tid)
+    if dir == "":
+        await os.copy_file(imagen, os.path_join(covers_dir(), "usercover-" + tid + ".jpg"), true)
+        return true
+    if formato != "":
+        if not variante_valida(formato):
+            return false
+        await os.copy_file(imagen, os.path_join(dir, "cover-" + formato + ".jpg"), true)
+        return true
+    await os.copy_file(imagen, os.path_join(dir, "cover.jpg"), true)
+    borrar_variantes(dir)
+    generar_variantes(dir)
+    return true
+
+# Ficheros de portada de la carpeta: [{name, path}] (para subirlos al servidor)
+fn List<Json> portadas_locales(string tid):
+    List<Json> out = []
+    string dir = carpeta_abs_de(tid)
+    if dir == "":
+        return out
+    List<string>? nombres = os.list_dir(dir)
+    if nombres == null:
+        return out
+    for int i in range(0, len(nombres)):
+        string n = nombres[i]
+        if n.ends_with(".jpg") and (n.starts_with("cover") or n.starts_with("thumb")):
+            out.add({ "name": n, "path": os.path_join(dir, n) })
+    return out
+
+# La mejor imagen de la carpeta para `formato` (una variante, o "" = la principal); "" si no hay.
+fn string portada_de_carpeta(string tid, string formato):
+    string dir = carpeta_abs_de(tid)
+    if dir == "":
+        return ""
+    if formato != "" and variante_valida(formato):
+        string v = os.path_join(dir, "cover-" + formato + ".jpg")
+        if os.is_file(v):
+            return v
+    List<string> orden = ["cover.jpg", "cover-1x1-512.jpg", "thumb-16x9.jpg"]
+    for int i in range(0, len(orden)):
+        string p = os.path_join(dir, orden[i])
+        if os.is_file(p):
+            return p
+    return ""
+
+# ─── Migración desde audio/<xx>/<id>.<ext> ───────────────────────────────────
+
+# events.lux, cada segundo: hasta 10 pistas por pasada, sin red (solo lo que ya hay en la caché).
+fn void carpetas_migrar_tick():
+    if ajuste("layout_carpetas", "") == "1":
+        return
+    List<Json> f = await sqlite.query("""
+        select af.track_id, af.rel_path, af.format, t.title, t.artist_display
+        from audio_files af join tracks t on t.id = af.track_id
+        where af.rel_path like 'audio/%' limit 10""")
+    if len(f) == 0:
+        # todo pasado: fuera las carpetas viejas que se hayan quedado vacías
+        string viejo = os.path_join(biblioteca_raiz(), "audio")
+        List<string>? shards = os.list_dir(viejo)
+        if shards != null:
+            for int i in range(0, len(shards)):
+                try:
+                    os.remove_dir(os.path_join(viejo, shards[i]))
+                catch e:
+                    log.info("carpetas: " + shards[i] + " no está vacía, se deja")
+        try:
+            os.remove_dir(viejo)
+        catch e:
+            log.info("carpetas: audio/ no está vacía, se deja")
+        ajuste_poner("layout_carpetas", "1")
+        log.info("carpetas: biblioteca migrada a una carpeta por canción")
+        return
+    string raiz = biblioteca_raiz()
+    for int i in range(0, len(f)):
+        string tid = jstr(f[i]["track_id"], "")
+        string rel = jstr(f[i]["rel_path"], "")
+        string ext = os.path_ext(rel).replace(".", "")
+        if ext == "":
+            ext = jstr(f[i]["format"], "mp3")
+        string dir = carpeta_libre(tid, jstr(f[i]["artist_display"], ""), jstr(f[i]["title"], ""))
+        string nuevo = dir + "/audio." + ext
+        try:
+            os.make_dir(os.path_join(raiz, dir))
+            if os.is_file(ruta_audio_abs(rel)):
+                await os.move(ruta_audio_abs(rel), os.path_join(raiz, nuevo))
+        catch e:
+            # no se pudo mover (permisos, disco): se deja como estaba y se reintenta en otra pasada
+            log.warn("carpetas: no se pudo mover " + rel + ": " + str(e))
+            continue
+        await sqlite.exec("update audio_files set rel_path = ? where track_id = ?", nuevo, tid)
+        escribir_meta_pista(tid)
+        poner_portadas_carpeta(tid, false)

@@ -71,6 +71,9 @@ post endpoint("/api/player/media-event", Json b):
     if tipo == "ended":
         # sin motor no hay evento de fin: el WebView lo reporta y la cola
         # avanza como si el motor hubiera entregado un "ended" natural
+        # suena en otro equipo: este <audio> no debería estar sonando; su fin no cuenta
+        if sync_remoto():
+            return null
         # la ventana de cola solo hace falta con sync activo (sync_publicar)
         bool con_cola = sync_activo()
         EstadoCola antes = con_cola ? leer_estado() : leer_estado_ligero()
@@ -78,6 +81,8 @@ post endpoint("/api/player/media-event", Json b):
         sync_publicar("ended", antes, con_cola ? leer_estado() : leer_estado_ligero())
         return null
     if tipo == "position":
+        if sync_remoto():
+            return null
         int ms = jint(jget(b, "ms"), 0)
         string tid = jstr(jget(b, "trackId"), "")
         if ms < 0:
@@ -88,7 +93,6 @@ post endpoint("/api/player/media-event", Json b):
             # interfaz cada 3 s sin que nada hubiera cambiado de verdad).
             state.set("movil_pista", tid)
             state.set("movil_pos_ms", str(ms))
-        sync_deriva(ms)
         # A SQLite solo de vez en cuando (restaurar la sesión) y al pausar o
         # saltar (`force`, lo manda web-audio.js): ahí sí interesa la posición
         # exacta para las estadísticas.

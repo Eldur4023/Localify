@@ -84,23 +84,36 @@ fn Json cmd_library_tracks(Json args):
         parametros2.add(parametros[i])
     parametros2.add(limite_pagina(args))
     parametros2.add(offset_pagina(args))
+    # hasta 5 parámetros; los que sobran no los usa la consulta (sqlite ignora los de más)
+    while len(parametros2) < 5:
+        parametros2.add(null)
+    Json p0 = parametros2[0]
+    Json p1 = parametros2[1]
+    Json p2 = parametros2[2]
+    Json p3 = parametros2[3]
+    Json p4 = parametros2[4]
     List<Json> filas = []
-    if len(parametros2) == 2:
-        filas = await sqlite.query(consulta, parametros2[0], parametros2[1])
-    elif len(parametros2) == 3:
-        filas = await sqlite.query(consulta, parametros2[0], parametros2[1], parametros2[2])
-    elif len(parametros2) == 4:
-        filas = await sqlite.query(consulta, parametros2[0], parametros2[1], parametros2[2], parametros2[3])
+    int n_params = len(parametros) + 2
+    if n_params == 2:
+        filas = await sqlite.query(consulta, p0, p1)
+    elif n_params == 3:
+        filas = await sqlite.query(consulta, p0, p1, p2)
+    elif n_params == 4:
+        filas = await sqlite.query(consulta, p0, p1, p2, p3)
     else:
-        filas = await sqlite.query(consulta, parametros2[0], parametros2[1], parametros2[2], parametros2[3], parametros2[4])
-    List<Json> total = await sqlite.query("select count(*) as n from tracks t where " + en_biblioteca_sql("t"))
+        filas = await sqlite.query(consulta, p0, p1, p2, p3, p4)
+    string sql_total = "select count(*) as n from tracks t where " + en_biblioteca_sql("t")
+    List<Json> total = await sqlite.query(sql_total)
     return { "items": track_rows_de(filas), "total": jint(total[0]["n"], 0), "nextCursor": null }
 
 fn Json cmd_library_stats():
-    List<Json> pistas = await sqlite.query("select count(*) as n, coalesce(sum(duration_ms), 0) as ms from tracks t where " + en_biblioteca_sql("t"))
+    string sql_pistas = "select count(*) as n, coalesce(sum(duration_ms), 0) as ms from tracks t where " + en_biblioteca_sql("t")
+    List<Json> pistas = await sqlite.query(sql_pistas)
     List<Json> locales = await sqlite.query("select count(*) as n, coalesce(sum(size_bytes), 0) as bytes from audio_files")
-    List<Json> albumes = await sqlite.query("select count(*) as n from albums a where exists (select 1 from tracks t where t.album_id = a.id and " + en_biblioteca_sql("t") + ")")
-    List<Json> artistas = await sqlite.query("select count(*) as n from artists ar where exists (select 1 from track_artists ta join tracks t on t.id = ta.track_id where ta.artist_id = ar.id and " + en_biblioteca_sql("t") + ")")
+    string sql_albumes = "select count(*) as n from albums a where exists (select 1 from tracks t where t.album_id = a.id and " + en_biblioteca_sql("t") + ")"
+    List<Json> albumes = await sqlite.query(sql_albumes)
+    string sql_artistas = "select count(*) as n from artists ar where exists (select 1 from track_artists ta join tracks t on t.id = ta.track_id where ta.artist_id = ar.id and " + en_biblioteca_sql("t") + ")"
+    List<Json> artistas = await sqlite.query(sql_artistas)
     List<Json> fallidas = await sqlite.query("select count(*) as n from download_jobs where state = 'failed'")
     return {
         "trackCount": jint(pistas[0]["n"], 0),
@@ -114,8 +127,39 @@ fn Json cmd_library_stats():
 
 fn int cmd_rescan():
     garantizar_biblioteca()
-    string raiz_audio = os.path_join(biblioteca_raiz(), "audio")
     int recuperados = 0
+    # carpetas por canción: <raíz>/<Artista>/<Título>/meta.json dice de qué pista es
+    string raiz = biblioteca_raiz()
+    List<string>? artistas = os.list_dir(raiz)
+    if artistas != null:
+        for int a in range(0, len(artistas)):
+            List<string>? titulos = os.list_dir(os.path_join(raiz, artistas[a]))
+            if titulos == null:
+                continue
+            for int k in range(0, len(titulos)):
+                string dir = os.path_join(raiz, artistas[a], titulos[k])
+                string m = os.path_join(dir, "meta.json")
+                if not os.is_file(m):
+                    continue
+                Json? meta = parse_json(await os.read_file(m))
+                string tid = meta == null ? "" : jstr(meta["id"], "")
+                string fichero = meta == null ? "" : jstr(meta["audio"], "")
+                if tid == "" or fichero == "" or not os.is_file(os.path_join(dir, fichero)):
+                    continue
+                List<Json> ya_t = await sqlite.query("select 1 from tracks where id = ?", tid)
+                if len(ya_t) == 0:
+                    continue
+                List<Json> ya_a = await sqlite.query("select 1 from audio_files where track_id = ?", tid)
+                if len(ya_a) > 0:
+                    continue
+                await sqlite.exec("""
+                    insert into audio_files(track_id, rel_path, format, size_bytes, source, verified_at)
+                    values(?, ?, ?, ?, ?, unixepoch()) on conflict(track_id) do nothing""",
+                    tid, artistas[a] + "/" + titulos[k] + "/" + fichero, os.path_ext(fichero).replace(".", ""),
+                    os.file_size(os.path_join(dir, fichero)), jstr(meta["source"], "youtube") == "imported" ? "imported" : "youtube")
+                recuperados = recuperados + 1
+    # formato antiguo: audio/<xx>/<id>.<ext>
+    string raiz_audio = os.path_join(biblioteca_raiz(), "audio")
     List<string>? shards = os.list_dir(raiz_audio)
     if shards != null:
         for int i in range(0, len(shards)):
@@ -149,7 +193,11 @@ fn int cmd_rescan():
 fn Json cmd_album_detail(string id):
     # álbum de catálogo (YouTube Music) aún sin pistas: se traen al abrirlo
     bool importando = false
-    if id.starts_with("MPRE") and len(await sqlite.query("select 1 from tracks where album_id = ? limit 1", id)) == 0:
+    bool vacio = false
+    if id.starts_with("MPRE"):
+        List<Json> hay = await sqlite.query("select 1 from tracks where album_id = ? limit 1", id)
+        vacio = len(hay) == 0
+    if vacio:
         if en_movil():
             importando = encolar_discografia("album", id)
         else:
@@ -393,10 +441,10 @@ fn Json cmd_importar_ficheros(Json args):
         int punto = ultimo_punto(ruta)
         if punto > 0:
             ext = ruta.slice(punto + 1).lower()
-        string shard = shard_de(tid)
-        string dir_destino = os.path_join(biblioteca_raiz(), "audio", shard)
+        string dir_rel = carpeta_para_pista(tid, artista, titulo)
+        string dir_destino = os.path_join(biblioteca_raiz(), dir_rel)
         os.make_dir(dir_destino)
-        string destino = os.path_join(dir_destino, tid + "." + ext)
+        string destino = os.path_join(dir_destino, "audio." + ext)
         if ruta != destino:
             await os.copy_file(ruta, destino, true)
         string album_id = ""
@@ -425,12 +473,14 @@ fn Json cmd_importar_ficheros(Json args):
         await sqlite.exec("""
             insert or ignore into audio_files(track_id, rel_path, format, codec, size_bytes, duration_ms, source, verified_at)
             values(?, ?, ?, ?, ?, ?, 'imported', unixepoch())
-            """, tid, "audio/" + shard + "/" + tid + "." + ext, ext, codec,
+            """, tid, dir_rel + "/audio." + ext, ext, codec,
             os.file_size(destino), int(dur * 1000.0))
         # portada incrustada en el fichero (si la hay) como portada de la pista
-        string propia = os.path_join(covers_dir(), "usercover-" + tid + ".jpg")
+        string propia = os.path_join(dir_destino, "cover.jpg")
         if not os.is_file(propia) and hay_binario("ffmpeg"):
             await os.run("ffmpeg", ["-v", "error", "-y", "-i", destino, "-an", "-map", "0:v:0", "-frames:v", "1", propia])
+        escribir_meta_pista(tid)
+        generar_variantes(dir_destino)
         importadas = importadas + 1
         ids_nuevos.add(tid)
         # a mi nube: que mis otros equipos (móvil, web...) también la vean
@@ -462,7 +512,7 @@ fn Json cmd_meta_pista(string tid):
         return error_api("NOT_FOUND", "error.invalid").status(404)
     return { "title": f[0]["title"], "artist": f[0]["artist"], "album": f[0]["album"],
              "trackNumber": jint(f[0]["track_number"], 0), "date": f[0]["date"],
-             "hasCover": os.is_file(os.path_join(covers_dir(), "usercover-" + tid + ".jpg")) }
+             "hasCover": os.is_file(os.path_join(covers_dir(), "usercover-" + tid + ".jpg")) or portada_de_carpeta(tid, "").ends_with("cover.jpg") }
 
 # Guarda título/artista/álbum/nº/fecha/portada y, si la pista tiene audio y el
 # servidor está activo con subida permitida, la aporta al servidor.
@@ -497,8 +547,16 @@ fn Json cmd_actualizar_pista(Json args):
             await sqlite.exec("insert or ignore into album_artists(album_id, artist_id, position) values(?, ?, 0)", album_id, aid)
     if jget(args, "removeCover") == true:
         os.remove_file(os.path_join(covers_dir(), "usercover-" + tid + ".jpg"))
+        string dir = carpeta_abs_de(tid)
+        if dir != "":
+            os.remove_file(os.path_join(dir, "cover.jpg"))
+            borrar_variantes(dir)
+            poner_portadas_carpeta(tid, true)
     if imagen != "" and os.is_file(imagen):
-        await os.copy_file(imagen, os.path_join(covers_dir(), "usercover-" + tid + ".jpg"), true)
+        poner_portada_propia(tid, imagen)
+    # la carpeta se llama como la canción
+    renombrar_carpeta_pista(tid)
+    srv_meta(tid)
     tocar_biblioteca()
     # Subida al servidor: solo con audio en disco y si el servidor aún no la tiene.
     srv_aportar(tid, titulo, artista, album)

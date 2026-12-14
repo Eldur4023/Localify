@@ -442,7 +442,7 @@ fn string ytm_resolver_por_metadatos(string artista, string titulo, int duracion
         if duracion_ms > 0 and p.duration_ms > 0:
             int dif = p.duration_ms - duracion_ms
             if dif < 0:
-                dif = -dif
+                dif = 0 - dif
             compatible = dif <= 10000
         if compatible:
             return p.id

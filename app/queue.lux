@@ -213,6 +213,9 @@ fn void cuear(EstadoCola e, int ms):
 # pista (es lo que se oye); si no, la última guardada. En el móvil no hay
 # motor: manda lo que el <audio> reportó (movil.lux, `/api/player/media-event`).
 fn int posicion_viva(EstadoCola e):
+    # suena en otro equipo: aquí el motor está parado; manda el ancla de la sincronización
+    if sync_remoto():
+        return sync_posicion_remota(e.track_id, e.position_ms)
     if e.track_id != "":
         if en_movil():
             if state.get("movil_pista", "") == e.track_id:
@@ -410,7 +413,7 @@ fn bool cola_avanzar(EstadoCola e, bool natural):
 
 fn bool cola_retroceder(EstadoCola e):
     # la actual vino de la cola de usuario: tirar del historial
-    if len(e.user_queue) == 0 and len(e.history) > 0 and e.context_queue == []:
+    if len(e.user_queue) == 0 and len(e.history) > 0 and len(e.context_queue) == 0:
         e.track_id = e.history[len(e.history) - 1]
         e.history = e.history.slice(0, len(e.history) - 1)
         cuear(e, 0)

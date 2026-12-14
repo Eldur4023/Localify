@@ -1,6 +1,7 @@
 {
   global:
     Java_*;
+    lux_native*;   # the app's native code (LUX_HOST_LUX): native_build.cpp looks it up with dlsym
   local:
     *;
 };

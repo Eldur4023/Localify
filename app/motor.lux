@@ -51,7 +51,8 @@ fn void motor_sincronizar(EstadoCola e):
     Json st = audio.status()
     string en_motor = jstr(st["trackId"], "")
 
-    if e.track_id == "":
+    # suena en otro equipo (sync.lux): este solo la sigue, en silencio
+    if e.track_id == "" or sync_remoto():
         if en_motor != "":
             audio.stop()
         state.set("motor_clave", "")
@@ -197,7 +198,7 @@ fn void motor_tick():
     if en_movil():
         # Una foto por segundo si hay algo vivo (suena, descargas, búsqueda remota, sync);
         # parado sin nada, cada 3 s: ahorra batería. Las órdenes publican la suya aparte.
-        bool vivo = state.get("snap_suena", "0") == "1" or state.get("dl_activos", "1") != "0" or state.get("remote_query", "") != "" or state.get("remote_ready", "") != "" or ajuste("sync_playback", "0") == "1"
+        bool vivo = state.get("snap_suena", "0") == "1" or state.get("dl_activos", "1") != "0" or state.get("remote_query", "") != "" or state.get("remote_ready", "") != "" or sync_activo()
         if state.incr("movil_tick", 1, vivo ? 1000 : 3000) == 1:
             publicar_snapshot_de(leer_estado_ligero())
         return

@@ -95,7 +95,7 @@ fn void marcar_sincronizada(string plid, string sid, int actualizada):
     ajuste_poner("srvpm:" + plid, meta_local(plid))
     ajuste_poner("srvpu:" + plid, str(actualizada))
 
-# Otro usuario u otro servidor en este equipo: los enlaces con la nube anterior no valen.
+# Otro servidor en este equipo: los enlaces con la nube anterior no valen.
 fn void olvidar_enlaces():
     await sqlite.exec("delete from settings where key like 'srvp%'")
 
@@ -115,12 +115,12 @@ fn void traer_a_local(string plid, Json pl):
     tocar_playlists()
 
 # Crea en el servidor una copia de una playlist local y la enlaza. Devuelve su id ("" si falla).
-fn string crear_en_servidor(string plid, string visibilidad = "private", bool colaborativa = false):
+fn string crear_en_servidor(string plid):
     List<Json> f = await sqlite.query("select name, coalesce(description, '') as d from playlists where id = ?", plid)
     if len(f) == 0:
         return ""
     Json? r = srv("POST", "/playlists", { "name": jstr(f[0]["name"], ""), "description": jstr(f[0]["d"], ""),
-        "visibility": visibilidad, "collaborative": colaborativa, "tracks": refs_de(pistas_locales_de(plid)) }, 15000)
+        "tracks": refs_de(pistas_locales_de(plid)) }, 15000)
     if r == null or r["status"] != 201:
         return ""
     string sid = str(r["body"]["id"])
@@ -148,21 +148,13 @@ fn Json sync_una(string plid, string sid):
         return { "localId": plid, "serverId": sid }
     bool local_cambio = lh != ultimo_h or ml != ultimo_m
     bool server_cambio = sh != ultimo_h or ms != ultimo_m
-    bool puede_pistas = pl["access"] == "owner" or pl["access"] == "member"
-    bool puede_meta = pl["access"] == "owner"
-    if local_cambio and not server_cambio and puede_pistas:
+    if local_cambio and not server_cambio:
         # empujo mis cambios
-        Dict<string, Json> cuerpo = { "tracks": refs_de(locales) }
-        if puede_meta:
-            List<Json> d = await sqlite.query("select name, coalesce(description, '') as d from playlists where id = ?", plid)
-            cuerpo["name"] = jstr(d[0]["name"], "")
-            cuerpo["description"] = jstr(d[0]["d"], "")
-            cuerpo["visibility"] = jstr(pl["visibility"], "private")
-            cuerpo["collaborative"] = pl["collaborative"] == true
-        Json? p = srv("PUT", "/playlists/" + sid, cuerpo, 15000)
+        List<Json> d = await sqlite.query("select name, coalesce(description, '') as d from playlists where id = ?", plid)
+        Json? p = srv("PUT", "/playlists/" + sid, { "tracks": refs_de(locales), "name": jstr(d[0]["name"], ""), "description": jstr(d[0]["d"], "") }, 15000)
         if p == null or p["status"] >= 300:
             return srv_fallo(p)
-    elif local_cambio and server_cambio and puede_pistas:
+    elif local_cambio and server_cambio:
         # cambiaron los dos: unión (lo mío primero, luego lo que solo tiene el servidor)
         List<string> mias = []
         for int i in range(0, len(locales)):
@@ -171,19 +163,13 @@ fn Json sync_una(string plid, string sid):
         for int i in range(0, len(remotas)):
             if not mias.contains(clave_ref(remotas[i])):
                 union.add(remotas[i])
-        Dict<string, Json> cuerpo = { "tracks": union }
-        if puede_meta:
-            cuerpo["name"] = jstr(pl["name"], "")
-            cuerpo["description"] = jstr(pl["description"], "")
-            cuerpo["visibility"] = jstr(pl["visibility"], "private")
-            cuerpo["collaborative"] = pl["collaborative"] == true
-        Json? p = srv("PUT", "/playlists/" + sid, cuerpo, 15000)
+        Json? p = srv("PUT", "/playlists/" + sid, { "tracks": union, "name": jstr(pl["name"], ""), "description": jstr(pl["description"], "") }, 15000)
         if p == null or p["status"] >= 300:
             return srv_fallo(p)
         Json fusion = { "tracks": union, "name": jstr(pl["name"], ""), "description": jstr(pl["description"], "") }
         traer_a_local(plid, fusion)
     else:
-        # cambió el servidor (u otra persona, o yo sin permiso): manda el servidor
+        # cambió el servidor (desde otro equipo): manda el servidor
         traer_a_local(plid, pl)
     Json? nuevo = srv("GET", "/playlists/" + sid, null, 10000)
     marcar_sincronizada(plid, sid, nuevo != null and nuevo["status"] == 200 ? jint(nuevo["body"]["updatedAt"], 0) : actualizada)
@@ -209,9 +195,9 @@ fn Json importar_playlist(string sid):
     return sync_una(plid, sid)
 
 # Portada propia de una playlist. `srvpc:<id>` recuerda el tamaño de la última portada
-# sincronizada: si la mía difiere y soy la dueña, subo la mía; si la del servidor difiere, la
-# bajo (así un cambio en otro equipo llega también a quien ya tenía una). Si cambiaron las dos
-# gana la de la dueña. `remota` es el resumen del servidor (hasCover, coverSize, owner).
+# sincronizada: si la mía difiere, subo la mía; si la del servidor difiere, la bajo (así un
+# cambio en otro equipo llega también al que ya tenía una). Si cambiaron las dos gana la de este
+# equipo. `remota` es el resumen del servidor (hasCover, coverSize).
 fn void sync_portada(string plid, string sid, Json remota):
     if plid == "" or remota == null:
         return
@@ -225,10 +211,9 @@ fn void sync_portada(string plid, string sid, Json remota):
     string marca = ajuste("srvpc:" + plid, "")
     bool cambio_local = tengo and str(os.file_size(abs)) != marca
     bool cambio_remoto = hay and str(jint(remota["coverSize"], 0)) != marca
-    bool duena = jstr(remota["owner"], "") == ajuste("server_user", "")
     Dict<string, string> cab = srv_cab()
     try:
-        if cambio_local and duena:
+        if cambio_local:
             Json u = await http.put(srv_base() + "/playlists/" + sid + "/cover", { "k": "1" }, cab, { "files": { "cover": abs }, "timeout_ms": 60000 })
             if jint(u["status"], 0) < 300:
                 ajuste_poner("srvpc:" + plid, str(os.file_size(abs)))
@@ -297,31 +282,30 @@ fn void sync_historial():
 # El origen de una escucha viaja entre equipos. Las playlists tienen un id distinto en cada
 # equipo: al servidor va su id de servidor ("sid") y al bajar se traduce al id local.
 # Álbumes y artistas ya tienen ids globales y van tal cual.
-fn string contexto_a_srv(string ctx):
-    Json? c = parse_json(ctx)
+fn string contexto_a_srv(string cx):
+    Json? c = parse_json(cx)
     if c == null or jstr(c["kind"], "") == "":
         return ""
     if jstr(c["kind"], "") == "playlist":
         string sid = ajuste("srvpl:" + jstr(c["id"], ""), "")
         return sid == "" ? str({ "kind": "playlist" }) : str({ "kind": "playlist", "sid": sid })
-    return ctx
+    return cx
 
 # null si no viene (la fila guarda NULL, como las escuchas sin origen)
-fn string? contexto_de_srv(string ctx):
-    Json? c = parse_json(ctx)
+fn string? contexto_de_srv(string cx):
+    Json? c = parse_json(cx)
     if c == null or jstr(c["kind"], "") == "":
         return null
     string sid = jstr(c["sid"], "")
     if sid != "":
         string local = local_de(sid)
         return local == "" ? str({ "kind": "playlist" }) : str({ "kind": "playlist", "id": local })
-    return ctx
+    return cx
 
 # Pasa por todas mis playlists. Barato cuando no hay cambios (sin peticiones por playlist).
 fn void srv_reconciliar():
     if not srv_activo():
         return
-    string yo = ajuste("server_user", "")
     Json? tl = srv("GET", "/playlist-tombstones")
     Json? ps = srv("GET", "/playlists")
     if tl == null or ps == null or tl["status"] != 200 or ps["status"] != 200:
@@ -340,7 +324,7 @@ fn void srv_reconciliar():
         if sid == "":
             # ¿ya hay una mía con el mismo nombre sin enlazar (de otro equipo)? se enlaza, no se duplica
             for int j in range(0, len(lista)):
-                if sid == "" and jstr(lista[j]["owner"], "") == yo and local_de(str(lista[j]["id"])) == "" and not borradas.contains(jint(lista[j]["id"], 0)) and normalizar(jstr(lista[j]["name"], "")) == normalizar(jstr(locales[i]["name"], "")) and not enlazadas.contains(str(lista[j]["id"])):
+                if sid == "" and local_de(str(lista[j]["id"])) == "" and not borradas.contains(jint(lista[j]["id"], 0)) and normalizar(jstr(lista[j]["name"], "")) == normalizar(jstr(locales[i]["name"], "")) and not enlazadas.contains(str(lista[j]["id"])):
                     sid = str(lista[j]["id"])
                     ajuste_poner("srvpl:" + plid, sid)
             if sid == "":
@@ -348,7 +332,7 @@ fn void srv_reconciliar():
                 if sid == "":
                     continue
                 enlazadas.add(sid)
-                sync_portada(plid, sid, { "hasCover": false, "owner": yo })
+                sync_portada(plid, sid, { "hasCover": false })
                 continue
             enlazadas.add(sid)
             sync_una(plid, sid)
@@ -357,7 +341,7 @@ fn void srv_reconciliar():
         enlazadas.add(sid)
         # con la lápida y la playlist aún viva en el servidor es una lápida vieja: no se borra nada
         if borradas.contains(int(sid)) and remotas[sid] == null:
-            # borrada en otro equipo (o por su dueña): se borra aquí también
+            # borrada en otro equipo: se borra aquí también
             await sqlite.exec("delete from playlists where id = ?", plid)
             olvidar_playlist(plid)
             tocar_playlists()
@@ -382,14 +366,9 @@ fn void srv_reconciliar():
         if len(existe) == 0:
             string sid = jstr(enlaces[i]["value"], "")
             if remotas[sid] != null:
-                if jstr(remotas[sid]["owner"], "") == yo:
-                    srv("DELETE", "/playlists/" + sid)
-                else:
-                    srv("DELETE", "/playlists/" + sid + "/members/" + http.url_encode(yo))
+                srv("DELETE", "/playlists/" + sid)
             olvidar_playlist(plid)
-    # 3) las mías y las conjuntas a las que me invitaron que este equipo aún no tiene: se traen.
-    # (La lista del servidor solo trae las mías y aquellas en las que soy miembro.) Si no
-    # la quiero, la borro aquí y con eso salgo de ella.
+    # 3) las que este equipo aún no tiene (creadas en otro): se traen
     for int i in range(0, len(lista)):
         string sid = str(lista[i]["id"])
         if not enlazadas.contains(sid) and not borradas.contains(int(sid)) and local_de(sid) == "":
@@ -421,9 +400,20 @@ fn Json traer_nube():
         int dur = jint(items[i]["durationMs"], 0)
         # 1) ¿ya tengo el audio? (misma id, o la misma canción con otra)
         string tid = ""
-        List<Json> propio = await sqlite.query("select 1 from audio_files where track_id = ?", p.id)
+        List<Json> propio = await sqlite.query("select rel_path, srv_rev from audio_files where track_id = ?", p.id)
         if len(propio) > 0:
             tid = p.id
+            # el audio se editó en otro equipo (curado): la copia de aquí es vieja y se vuelve a bajar.
+            # srv_rev 0 = copia de antes de llevar la cuenta: se da por buena.
+            int rev = jint(items[i]["rev"], 0)
+            int mia = jint(propio[0]["srv_rev"], 0)
+            if mia == 0 and rev > 0:
+                await sqlite.exec("update audio_files set srv_rev = ? where track_id = ?", rev, tid)
+            elif rev > mia:
+                os.remove_file(ruta_audio_abs(jstr(propio[0]["rel_path"], "")))
+                await sqlite.exec("delete from audio_files where track_id = ?", tid)
+                asegurar_descarga(tid, "prefetch")
+                encoladas = encoladas + 1
         else:
             tid = equivalente_local(tn, an, dur, "", true)
         if tid != "":

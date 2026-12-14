@@ -1,0 +1,144 @@
+# editor.lux — Editor de audio (curado de la biblioteca, solo escritorio).
+#
+# Toda la edición (cortar, copiar, pegar, fundidos...) ocurre en el navegador sobre el PCM
+# decodificado (views/editor.js). Aquí solo llega el resultado como WAV y se recodifica al
+# formato de la canción: o sustituye su audio (y sube la nueva versión al servidor), o se
+# guarda como canción nueva en su propia carpeta "Artista/Título".
+
+# ffmpeg para cada formato de salida (lo que no esté aquí sale en opus)
+fn List<string> codec_editor(string ext):
+    if ext == "m4a":
+        return ["-c:a", "aac", "-b:a", "256k"]
+    if ext == "mp3":
+        return ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3"]
+    if ext == "flac":
+        return ["-c:a", "flac"]
+    if ext == "wav":
+        return ["-c:a", "pcm_s16le"]
+    if ext == "ogg":
+        return ["-c:a", "libvorbis", "-q:a", "6"]
+    return ["-c:a", "libopus", "-b:a", "160k"]
+
+fn string ext_editor(string formato):
+    return ["opus", "m4a", "mp3", "flac", "wav", "ogg"].contains(formato) ? formato : "opus"
+
+# Recodifica `wav` a `destino` con sus etiquetas. Devuelve la duración en ms (0 si falló).
+fn int codificar_editor(string wav, string destino, string ext, string titulo, string artista, string album):
+    List<string> args = ["-v", "error", "-y", "-i", wav, "-vn", "-map_metadata", "-1"] + codec_editor(ext) + etiquetas_ffmpeg(titulo, artista, album, 0, "", "")
+    args.add(destino)
+    Json r = await os.run("ffmpeg", args)
+    if jint(r["status"], 1) != 0 or not os.is_file(destino):
+        os.remove_file(destino)
+        return 0
+    Json? info = ffprobe_info(destino)
+    return info == null ? 0 : int(jdbl(jget(jget(info, "format"), "duration"), 0.0) * 1000.0)
+
+post endpoint("/api/editor/save/:id", string id, File audio, string mode = "new", string title = ""):
+    if not hay_binario("ffmpeg"):
+        return error_api("NO_FFMPEG", "editor.no_ffmpeg").status(400)
+    List<Json> f = await sqlite.query("""
+        select t.title, t.artist_display, t.artist_norm, t.album_id, coalesce(al.title, '') as album, af.rel_path, af.format
+        from tracks t join audio_files af on af.track_id = t.id left join albums al on al.id = t.album_id
+        where t.id = ?""", id)
+    if len(f) == 0:
+        return error_api("NOT_FOUND", "error.invalid").status(404)
+    string artista = jstr(f[0]["artist_display"], "")
+    string album = jstr(f[0]["album"], "")
+    string ext = ext_editor(jstr(f[0]["format"], ""))
+    garantizar_biblioteca()
+    string tmpdir = os.path_join(biblioteca_raiz(), ".tmp")
+    os.make_dir(tmpdir)
+    string nombre = audio.save(tmpdir)
+    if nombre == "":
+        return status(500)
+    string wav = os.path_join(tmpdir, nombre)
+
+    if mode == "overwrite":
+        string titulo = jstr(f[0]["title"], "")
+        string dir_rel = carpeta_rel_de(id)
+        if dir_rel == "":
+            # formato antiguo (audio/<xx>/): pasa a su carpeta
+            dir_rel = carpeta_para_pista(id, artista, titulo)
+        string dir = os.path_join(biblioteca_raiz(), dir_rel)
+        os.make_dir(dir)
+        # el id en el servidor se busca ANTES de cambiar la duración (la identidad la incluye)
+        string sid = srv_activo() ? srv_id_cache(id) : ""
+        string tmp = os.path_join(dir, "edit-tmp." + ext)
+        int dur = codificar_editor(wav, tmp, ext, titulo, artista, album)
+        os.remove_file(wav)
+        if dur <= 0:
+            return error_api("ENCODE", "editor.save_failed").status(500)
+        string viejo = ruta_audio_abs(jstr(f[0]["rel_path"], ""))
+        string destino = os.path_join(dir, "audio." + ext)
+        if viejo != destino:
+            os.remove_file(viejo)
+        os.remove_file(destino)
+        await os.move(tmp, destino)
+        string rel = dir_rel + "/audio." + ext
+        await sqlite.exec("""update audio_files set rel_path = ?, format = ?, size_bytes = ?, duration_ms = ?, verified_at = unixepoch()
+            where track_id = ?""", rel, ext, os.file_size(destino), dur, id)
+        await sqlite.exec("update tracks set duration_ms = ?, metadata_locked = 1 where id = ?", dur, id)
+        escribir_meta_pista(id)
+        if sid != "" and ajuste("server_upload", "1") == "1":
+            if srv_poner(sid, destino, ext, titulo, artista, album, dur, true, id):
+                state.set("srvid:" + id, sid, 600000)
+        tocar_biblioteca()
+        return { "trackId": id, "durationMs": dur }
+
+    # canción nueva: mismos datos, otro título, su propia carpeta y las portadas de la original
+    string titulo = title.trim() == "" ? jstr(f[0]["title"], "") + " (edit)" : title.trim()
+    string nid = "local_" + hash.sha256(id + "|" + str(time.now()) + "|" + hash.random_hex(4)).slice(0, 20)
+    string dir_rel = carpeta_para_pista(nid, artista, titulo)
+    string dir = os.path_join(biblioteca_raiz(), dir_rel)
+    os.make_dir(dir)
+    string destino = os.path_join(dir, "audio." + ext)
+    int dur = codificar_editor(wav, destino, ext, titulo, artista, album)
+    os.remove_file(wav)
+    if dur <= 0:
+        os.remove_dir(dir, true)
+        return error_api("ENCODE", "editor.save_failed").status(500)
+    await sqlite.exec("""
+        insert into tracks(id, title, title_norm, album_id, duration_ms, artist_display, artist_norm, metadata_locked, metadata_at, added_at)
+        values(?, ?, ?, ?, ?, ?, ?, 1, unixepoch(), unixepoch())""",
+        nid, titulo, normalizar(titulo), f[0]["album_id"], dur, artista, jstr(f[0]["artist_norm"], ""))
+    await sqlite.exec("insert or ignore into track_artists(track_id, artist_id, position) select ?, artist_id, position from track_artists where track_id = ?", nid, id)
+    await sqlite.exec("""insert into audio_files(track_id, rel_path, format, size_bytes, duration_ms, source, verified_at)
+        values(?, ?, ?, ?, ?, 'imported', unixepoch())""", nid, dir_rel + "/audio." + ext, ext, os.file_size(destino), dur)
+    string origen = carpeta_abs_de(id)
+    if origen != "":
+        List<string>? ficheros = os.list_dir(origen)
+        if ficheros != null:
+            for int i in range(0, len(ficheros)):
+                if ficheros[i].ends_with(".jpg") and (ficheros[i].starts_with("cover") or ficheros[i].starts_with("thumb")):
+                    await os.copy_file(os.path_join(origen, ficheros[i]), os.path_join(dir, ficheros[i]), true)
+    if not os.is_file(os.path_join(dir, "cover.jpg")):
+        # original en el formato antiguo: la portada del álbum / miniatura, como al descargar
+        poner_portadas_carpeta(nid, false)
+    escribir_meta_pista(nid)
+    srv_aportar(nid, titulo, artista, album)
+    tocar_biblioteca()
+    return { "trackId": nid, "durationMs": dur }
+
+# El audio de la canción en WAV (48 kHz) para el editor: así el WebView lo decodifica siempre,
+# sea cual sea el formato. Uno solo a la vez en .tmp (el anterior se borra).
+get endpoint("/api/editor/wav/:id", string id):
+    if not hay_binario("ffmpeg"):
+        return error_api("NO_FFMPEG", "editor.no_ffmpeg").status(400)
+    List<Json> f = await sqlite.query("select rel_path from audio_files where track_id = ?", id)
+    if len(f) == 0:
+        return status(404)
+    string ruta = ruta_audio_abs(jstr(f[0]["rel_path"], ""))
+    if not os.is_file(ruta):
+        return status(404)
+    string tmpdir = os.path_join(biblioteca_raiz(), ".tmp")
+    os.make_dir(tmpdir)
+    List<string>? hay = os.list_dir(tmpdir)
+    if hay != null:
+        for int i in range(0, len(hay)):
+            if hay[i].starts_with("editor-") and hay[i].ends_with(".wav"):
+                os.remove_file(os.path_join(tmpdir, hay[i]))
+    string wav = os.path_join(tmpdir, "editor-" + hash.sha256(id).slice(0, 12) + ".wav")
+    Json r = await os.run("ffmpeg", ["-v", "error", "-y", "-i", ruta, "-vn", "-ar", "48000", "-c:a", "pcm_s16le", wav])
+    if jint(r["status"], 1) != 0 or not os.is_file(wav):
+        return error_api("DECODE", "editor.load_failed").status(500)
+    return send_file(wav)

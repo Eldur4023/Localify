@@ -734,11 +734,16 @@ private:
                     if (call.call_index == db_query_id() || call.call_index == db_exec_id()) {
                         if (call.args.empty() || !call.args[0].value) return std::nullopt;
                         auto tsql = tipo_provable(*call.args[0].value);
-                        if (!tsql || tsql->kind() != Type::Kind::String) return std::nullopt;
+                        // la SQL puede llegar como Value (un `fn string` que el comprobador no tipa):
+                        // llamada_db() la pasa a texto en tiempo de ejecución, como el bytecode
+                        if (!tsql || (tsql->kind() != Type::Kind::String && tsql->kind() != Type::Kind::Json))
+                            return std::nullopt;
                         for (size_t i = 1; i < call.args.size(); ++i) {
                             if (!call.args[i].value) return std::nullopt;
                             auto ta = tipo_provable(*call.args[i].value);
-                            if (!ta || !(es_escalar_json(ta->kind()) || ta->kind() == Type::Kind::Json))
+                            // una List también: `where id in (?)` la expande el driver, igual que en bytecode
+                            if (!ta || !(es_escalar_json(ta->kind()) || ta->kind() == Type::Kind::Json ||
+                                         ta->kind() == Type::Kind::List))
                                 return std::nullopt;
                         }
                         usa_await_ = true;
@@ -1996,9 +2001,9 @@ public:
             // `o` es de una clase que de verdad tiene ese campo.
             case IrExprKind::Member:
                 if (!e.object && e.call_name.empty())
-                    return "lux_dyn_global(l_ctx, " + std::to_string(native_id("__session_get")) + ", LuxL{}.add(Value::str(" +
+                    return "lux_dyn_global(lx_ctx, " + std::to_string(native_id("__session_get")) + ", LuxL{}.add(Value::str(" +
                            literal_string(e.text) + ")).items())";
-                if (!e.object) return "lux_dyn_global(" + std::string(con_ctx() ? "l_ctx" : "lux_ctx()") + ", " +
+                if (!e.object) return "lux_dyn_global(" + std::string(con_ctx() ? "lx_ctx" : "lux_ctx()") + ", " +
                                       std::to_string(e.call_index) + ", Value::List{})";
                 if (comprobador_.dinamica(e))
                     return "lux_json_member(" + valor_json(*e.object) + ", " + literal_string(e.text) + ")";
@@ -2031,6 +2036,11 @@ public:
                     // el valor de retorno de una ruta.
                     std::string a = valor_json(*e.lhs);
                     std::string b = valor_json(*e.rhs);
+                    // the right side awaits: a plain lambda cannot hold a co_await, so it becomes a
+                    // coroutine lambda that lux_y_async/lux_o_async await only when it is needed
+                    if ((e.text == "and" || e.text == "or") && b.find("co_await") != std::string::npos)
+                        return "(co_await lux_" + std::string(e.text == "and" ? "y" : "o") + "_async(" + a +
+                               ", [&]() -> lux::Task<Value> { co_return " + b + "; }))";
                     if (e.text == "and") return "([&]() -> Value { Value __a = " + a + "; return __a.truthy() ? " + b + " : __a; }())";
                     if (e.text == "or")  return "([&]() -> Value { Value __a = " + a + "; return __a.truthy() ? __a : " + b + "; }())";
                     if (e.text == "+")  return "lux_json_add("  + a + ", " + b + ")";
@@ -2082,7 +2092,7 @@ public:
                 if (e.call_shape == IrCallShape::ConstructorCall && comprobador_.dinamica(e))
                     return instancia_dinamica(e);
                 if (comprobador_.dinamica(e)) {
-                    const std::string ctx = con_ctx() ? "l_ctx" : "lux_ctx()";
+                    const std::string ctx = con_ctx() ? "lx_ctx" : "lux_ctx()";
                     std::string args = "LuxL{}";
                     for (const auto& a : e.args) args += ".add(" + consumir(*a.value, true) + ")";
                     args += ".items()";
@@ -2139,7 +2149,7 @@ public:
                 if (e.call_shape == IrCallShape::ClassMethodCall) {
                     const auto& rol = comprobador_.roles().at(e.call_index);
                     const std::string f = "l_" + rol.clase + "_" + rol.metodo;
-                    std::string s = con_ctx() ? "lux_call_in(l_ctx, " + f + ", " + expr(*e.object)
+                    std::string s = con_ctx() ? "lux_call_in(lx_ctx, " + f + ", " + expr(*e.object)
                                           : f + "(" + expr(*e.object);
                     const FirmaNativa* m = comprobador_.metodo(rol.clase, rol.metodo);
                     for (size_t i = 0; i < e.args.size(); ++i)
@@ -2303,7 +2313,7 @@ public:
                 std::string s = metodo ? "lux_str_" + e.call_name
                                        : nombre_cpp(nombre_por_indice_.at(static_cast<size_t>(e.call_index)));
                 const bool en_ctx = !metodo && con_ctx();
-                s = en_ctx ? "lux_call_in(l_ctx, " + s : s + "(";
+                s = en_ctx ? "lux_call_in(lx_ctx, " + s : s + "(";
                 if (metodo) {
                     s += expr(*e.object);
                     for (const auto& a : e.args) s += ", " + expr(*a.value);
@@ -2373,9 +2383,14 @@ public:
         std::string params = "LuxL{}";
         for (const auto& a : call.args) params += ".add(" + consumir(*a.value, true) + ")";
         params += ".items()";
-        const std::string id = std::to_string(call.call_index);
-        const std::string v = awaited ? "(co_await lux_module_await(l_ctx, " + id + ", " + params + "))"
-                            : con_ctx() ? "lux_module_call(l_ctx, " + id + ", " + params + ")"
+        // By name, not by the flat id: the ids depend on which modules a build compiles in, and code
+        // generated by one build (the host's `lux`) can run in another (the Android library).
+        const BuiltinModuleFn& mf = builtin_module_function_at(call.call_index);
+        const auto punto = mf.full_name.find('.');
+        const std::string id = "lux_mid<" + literal_string(mf.full_name.substr(0, punto)) + ", " +
+                               literal_string(mf.full_name.substr(punto + 1)) + ">()";
+        const std::string v = awaited ? "(co_await lux_module_await(lx_ctx, " + id + ", " + params + "))"
+                            : con_ctx() ? "lux_module_call(lx_ctx, " + id + ", " + params + ")"
                                     : "lux_fn_module_call(" + id + ", " + params + ")";
         const std::string& r = builtin_module_function_at(call.call_index).returns;
         if (r == "string") return "lux_module_str(" + v + ")";
@@ -2392,6 +2407,18 @@ public:
         const ClaseNativa& c = *comprobador_.clase(rol.clase);
         const auto& params = c.ctor_params.at(e.args.size());
         std::string s = "LuxD{}";
+        auto simple = c.ctor_cuerpo_simple.find(e.args.size());
+        if (simple != c.ctor_cuerpo_simple.end()) {
+            for (const auto& f : c.campos) {
+                auto a = simple->second.find(f.nombre);
+                std::string v = "Value::null()";
+                if (a != simple->second.end())
+                    v = a->second[0] == '=' ? a->second.substr(1)
+                                            : valor_json(*e.args[std::stoul(a->second.substr(1))].value);
+                s += ".add(" + literal_string(f.nombre) + ", " + v + ")";
+            }
+            return s + ".done()";
+        }
         for (const auto& f : c.campos) {
             auto it = std::find(params.begin(), params.end(), f.nombre);
             s += ".add(" + literal_string(f.nombre) + ", " +
@@ -2408,7 +2435,7 @@ public:
     std::string llamada_asincrona(const IrExpr& call) const {
         const std::string args = argumentos_usuario(call);
         return "(co_await " + nombre_cpp(nombre_por_indice_.at(static_cast<size_t>(call.call_index))) +
-               "(l_ctx" + (args.empty() ? "" : ", " + args) + "))";
+               "(lx_ctx" + (args.empty() ? "" : ", " + args) + "))";
     }
 
     // A user function's arguments; one for a Value parameter goes through
@@ -2435,7 +2462,9 @@ public:
         std::string sql    = "std::string()";
         std::string params = "lux_db_params()";
         if (dbop == "Query" || dbop == "Exec") {
-            sql = expr(*call.args[0].value);
+            auto tsql = comprobador_.tipo_provable(*call.args[0].value);
+            sql = tsql && tsql->kind() == Type::Kind::String ? expr(*call.args[0].value)
+                                                              : "(" + valor_json(*call.args[0].value) + ").to_string()";
             params = "lux_db_params(";
             for (size_t i = 1; i < call.args.size(); ++i) {
                 if (i > 1) params += ", ";
@@ -2752,7 +2781,7 @@ public:
 
             case IrStmtKind::Assign: {
                 if (s.assign_target == IrAssignTarget::Session)
-                    return "lux_dyn_global(l_ctx, " + std::to_string(native_id("__session_set")) + ", LuxL{}.add(Value::str(" +
+                    return "lux_dyn_global(lx_ctx, " + std::to_string(native_id("__session_set")) + ", LuxL{}.add(Value::str(" +
                            literal_string(s.assign_field) + ")).add(" + valor_json(*s.value) + ").items());";
                 if (comprobador_.en_value(s) && s.assign_target == IrAssignTarget::Member)
                     return "lux_json_set_member(" + expr(*s.assign_object) + ", " + literal_string(s.assign_field) +
@@ -2884,22 +2913,22 @@ public:
     // Like bytecode's ctx.response_written: when something in the body
     // already wrote the response (pdf.send()), the return value is dropped.
     std::string respuesta_de_retorno(const IrExpr* e) const {
-        if (!e) return "if (!lux_answered(res, l_ctx)) res.status(204).send(\"\"); " + ret_vacio();
+        if (!e) return "if (!lux_answered(res, lx_ctx)) res.status(204).send(\"\"); " + ret_vacio();
         if (registro(e))
-            return "if (!lux_answered(res, l_ctx)) res.header(\"Content-Type\", \"application/json; charset=utf-8\").send(lux_rec_json(" +
+            return "if (!lux_answered(res, lx_ctx)) res.header(\"Content-Type\", \"application/json; charset=utf-8\").send(lux_rec_json(" +
                    nombre_cpp(e->text) + ")); " + ret_vacio();
         // A literal's JSON is the same every time: serialized here, once,
         // by the very Value::to_json_text() the request would have run.
         if (Value k; constante(*e, k) && !k.is_null())
-            return "if (!lux_answered(res, l_ctx)) res.header(\"Content-Type\", \"application/json; charset=utf-8\").send(std::string(" +
+            return "if (!lux_answered(res, lx_ctx)) res.header(\"Content-Type\", \"application/json; charset=utf-8\").send(std::string(" +
                    literal_string(k.to_json_text()) + ")); " + ret_vacio();
         // A dynamic value may turn out null at run time: a 204, as in bytecode.
         auto t = comprobador_.tipo_provable(*e);
         if (t && es_json_dinamico(*t))
-            return "{ Value __r = " + valor_json(*e) + "; if (!lux_answered(res, l_ctx)) { if (__r.is_null()) "
+            return "{ Value __r = " + valor_json(*e) + "; if (!lux_answered(res, lx_ctx)) { if (__r.is_null()) "
                    "res.status(204).send(\"\"); else res.header(\"Content-Type\", \"application/json; "
                    "charset=utf-8\").send(__r.to_json_text()); } } " + ret_vacio();
-        return "if (!lux_answered(res, l_ctx)) res.header(\"Content-Type\", \"application/json; charset=utf-8\").send(" +
+        return "if (!lux_answered(res, lx_ctx)) res.header(\"Content-Type\", \"application/json; charset=utf-8\").send(" +
                valor_json(*e) + ".to_json_text()); " + ret_vacio();
     }
 
@@ -2938,7 +2967,12 @@ public:
         // DictLit/ListLit mas grande.
         if (e.kind == IrExprKind::Call && e.call_shape == IrCallShape::BuiltinMethodCall &&
             e.call_name == "status")
-            return "(res.status(" + expr(*e.args[0].value) + ").mark_route_body(), " + valor_json(*e.object) + ")";
+        {
+            // fuera de una ruta (un `fn` que devuelve `X.status(N)`, llamado desde una) no hay `res`
+            // local: se fija en la respuesta de la petición en curso, como hace el bytecode
+            const std::string r = ruta_ ? "res" : std::string(con_ctx() ? "lx_ctx" : "lux_ctx()") + ".res";
+            return "(" + r + ".status(" + expr(*e.args[0].value) + ").mark_route_body(), " + valor_json(*e.object) + ")";
+        }
         if (e.kind == IrExprKind::StringLit) return "lux_k<" + literal_string(e.text) + ">()";
         auto t = comprobador_.tipo_provable(e);
         // Json (Fase 5.5), o un List<Json>/Dict<string,Json> (mismo
@@ -3013,7 +3047,7 @@ public:
     // de una transaccion abierta ya es un fallo grave del motor, y este
     // documento evita a proposito que bytecode y --native diverjan en que
     // limpian y que no.
-    // A route, or an async function: it has the request's NativeCtx as l_ctx.
+    // A route, or an async function: it has the request's NativeCtx as lx_ctx.
     bool con_ctx() const { return ruta_ || asincrona_; }
 
     std::string ret_vacio() const {
@@ -3233,17 +3267,17 @@ std::optional<FuncionNativa> generar_funcion_nativa(const FnDecl& fn, const IrBl
     // ponytail: no LuxDepth here -- a thread_local count is wrong across
     // suspensions; recursion through await grows the heap, not the stack.
     if (comprobador.usa_await()) {
-        std::string params = "lux_script::NativeCtx& l_ctx";
+        std::string params = "lux_script::NativeCtx& lx_ctx";
         for (size_t i = 0; i < fn.params.size(); ++i)
             params += ", " + tipo_cpp(firma.params[i]) + " " + nombre_cpp(fn.params[i].name);
         out.firma_cpp = "lux::Task<" + tipo_cpp(retorno_decl) + "> " + nombre_cpp(fn.name) + "(" + params + ")";
         Generador gen(nombre_por_indice, comprobador, /*ruta=*/false, /*asincrona=*/true);
         gen.retorno_json(es_json_dinamico(retorno_decl));
         for (size_t i = 0; i < fn.params.size(); ++i) gen.registrar(static_cast<int>(i), fn.params[i].name);
-        out.cuerpo_cpp = "{\n    lux::Request& req = l_ctx.req; lux::Response& res = l_ctx.res; (void)req; (void)res;\n"
-                         "    auto& l_pinned_workers = l_ctx.pinned_workers; (void)l_pinned_workers;\n"
-                         "    auto& l_last_insert_ids = l_ctx.last_insert_ids; (void)l_last_insert_ids;\n"
-                         "    auto& l_poisoned_db = l_ctx.poisoned_db; (void)l_poisoned_db;\n" +
+        out.cuerpo_cpp = "{\n    lux::Request& req = lx_ctx.req; lux::Response& res = lx_ctx.res; (void)req; (void)res;\n"
+                         "    auto& l_pinned_workers = lx_ctx.pinned_workers; (void)l_pinned_workers;\n"
+                         "    auto& l_last_insert_ids = lx_ctx.last_insert_ids; (void)l_last_insert_ids;\n"
+                         "    auto& l_poisoned_db = lx_ctx.poisoned_db; (void)l_poisoned_db;\n" +
                          gen.block(body, 1) +
                          (retorno_decl.kind() == Type::Kind::Void ? "    co_return;\n}"
                           : cae_al_final ? "    co_return Value::null();\n}" : "}");
@@ -3772,10 +3806,10 @@ std::optional<RutaNativa> generate_native_route(const RouteDecl& route, const Ir
     // mismo hilo. Barato: un vector vacio no reasigna memoria al
     // limpiarse.
     cuerpo += "    lux_script::last_validation_messages().clear();\n";
-    cuerpo += "    lux_script::NativeCtx l_ctx = lux_route_ctx(req, res);\n";
+    cuerpo += "    lux_script::NativeCtx lx_ctx = lux_route_ctx(req, res);\n";
     if (comprobador.usa_sesion())
         cuerpo += "    lux_script::SessionState l_session;\n    Value l_claims;\n"
-                  "    lux_script::begin_auth(*g_lux_auth, req, l_session, l_claims, l_ctx);\n";
+                  "    lux_script::begin_auth(*g_lux_auth, req, l_session, l_claims, lx_ctx);\n";
     // Parsed at most once per request, only if some query-style parameter
     // below actually needs it (req.form() itself is cheap when the
     // content-type is not application/x-www-form-urlencoded -- it returns
@@ -3802,13 +3836,13 @@ std::optional<RutaNativa> generate_native_route(const RouteDecl& route, const Ir
     // The ctx's own: an async function called from here pins the same
     // connections (NativeCtx is what the VM shares across calls too).
     if (asincrona)
-        cuerpo += "    auto& l_pinned_workers = l_ctx.pinned_workers;\n"
-                  "    auto& l_last_insert_ids = l_ctx.last_insert_ids;\n"
-                  "    auto& l_poisoned_db = l_ctx.poisoned_db;\n";
+        cuerpo += "    auto& l_pinned_workers = lx_ctx.pinned_workers;\n"
+                  "    auto& l_last_insert_ids = lx_ctx.last_insert_ids;\n"
+                  "    auto& l_poisoned_db = lx_ctx.poisoned_db;\n";
     if (preparar) {
         if (con_archivos)
             cuerpo += "    std::vector<lux::MultipartPart> l__parts;\n"
-                      "    if (auto p = lux::parse_multipart(req)) { l__parts = std::move(*p); l_ctx.parts = &l__parts; l_ctx.uploads = true; }\n";
+                      "    if (auto p = lux::parse_multipart(req)) { l__parts = std::move(*p); lx_ctx.parts = &l__parts; lx_ctx.uploads = true; }\n";
         // A Dict class body whose validate: rules compiled: bytecode binds
         // it, the rules run here (see construir_clases).
         const ClaseNativa* reglas = nullptr;
@@ -3821,7 +3855,7 @@ std::optional<RutaNativa> generate_native_route(const RouteDecl& route, const Ir
         }
         cuerpo += "    std::vector<Value> l__args;\n"
                   "    if (!lux_script::prepare_native_args(g_lux_binds, " + std::to_string(indice) +
-                  ", req, res, l_ctx, l__args" + (reglas ? ", false" : "") + ")) { " + gen.ret_vacio() + " }\n";
+                  ", req, res, lx_ctx, l__args" + (reglas ? ", false" : "") + ")) { " + gen.ret_vacio() + " }\n";
         if (reglas) {
             cuerpo += "    {\n        const Value::Dict& __d = l__args[" + std::to_string(reglas_en) + "].as_dict();\n";
             for (const auto& c : reglas->campos)
@@ -3957,7 +3991,7 @@ std::optional<RutaNativa> generate_native_route(const RouteDecl& route, const Ir
     if (asincrona && comprobador.usa_transaccion())
         cuerpo += "    co_await lux_script::rollback_pending_db(l_pinned_workers, req.loop);\n";
     if (comprobador.usa_sesion()) cuerpo += "    lux_script::end_auth(*g_lux_auth, l_session, res);\n";
-    cuerpo += "    if (!lux_answered(res, l_ctx)) res.status(204).send(\"\");\n";
+    cuerpo += "    if (!lux_answered(res, lx_ctx)) res.status(204).send(\"\");\n";
     cuerpo += "    } catch (const LuxNativeError&) {\n";
     cuerpo += "        Value::Dict __e;\n";
     // is_production_mode() (natives.hpp) -- same function bytecode's own
@@ -4695,9 +4729,70 @@ void construir_clases(const Program& prog, const ClassSigs& clases_sig,
             roles[static_cast<int>(fsig_it->second.index)] = RolFuncion{c.name, m.name, true};
         }
 
+        // A body that only assigns parameters or literals to fields (`this.a = a`, `this.b = ""`,
+        // `this.c = []`) is data, not logic: it compiles like a constructor without a body.
+        auto cuerpo_simple = [&](const CtorDecl& ct, std::map<std::string, std::string>& out) {
+            std::set<std::string> campos;
+            for (const auto& f : c.fields) campos.insert(f.name);
+            for (const auto& st : ct.body) {
+                if (!st || st->kind != StmtKind::Assign || !st->target || !st->value) return false;
+                const Expr& t = *st->target;
+                if (t.kind != ExprKind::Member || !t.object || t.object->kind != ExprKind::This ||
+                    !campos.count(t.text) || out.count(t.text))
+                    return false;
+                const Expr& v = *st->value;
+                std::string x;
+                switch (v.kind) {
+                    case ExprKind::Ident: {
+                        size_t i = 0;
+                        while (i < ct.params.size() && ct.params[i].name != v.text) ++i;
+                        if (i == ct.params.size()) return false;
+                        x = "p" + std::to_string(i);
+                        break;
+                    }
+                    case ExprKind::StringLit: x = "=Value::str(std::string(" + literal_string(v.text) + "))"; break;
+                    case ExprKind::IntLit:    x = "=Value::integer(" + std::to_string(v.int_value) + "LL)"; break;
+                    case ExprKind::FloatLit: {
+                        char b[40];
+                        std::snprintf(b, sizeof b, "%.17g", v.float_value);
+                        x = std::string("=Value::real(") + b + ")";
+                        break;
+                    }
+                    case ExprKind::BoolLit:   x = std::string("=Value::boolean(") + (v.bool_value ? "true" : "false") + ")"; break;
+                    case ExprKind::NullLit:   x = "=Value::null()"; break;
+                    case ExprKind::ListLit:   if (!v.items.empty()) return false; x = "=Value::list()"; break;
+                    case ExprKind::DictLit:   if (!v.entries.empty()) return false; x = "=Value::dict()"; break;
+                    default: return false;
+                }
+                out[t.text] = x;
+            }
+            return true;
+        };
         for (const auto& ct : c.ctors) {
             auto idx_it = sig_it->second.ctors.find(ct.params.size());
             if (idx_it == sig_it->second.ctors.end()) continue;
+            if (ct.has_body) {
+                std::map<std::string, std::string> asig;
+                if (cuerpo_simple(ct, asig)) {
+                    // A Dict class: built field by field from `asig` (instancia_dinamica).
+                    // A struct class: only when it is exactly the automap (each field from the
+                    // parameter in its own position), the one C++ constructor there is.
+                    bool automapeo = ct.params.size() == c.fields.size() && asig.size() == c.fields.size();
+                    for (size_t i = 0; automapeo && i < c.fields.size(); ++i)
+                        automapeo = asig[c.fields[i].name] == "p" + std::to_string(i);
+                    if (cn.dinamica) {
+                        roles[static_cast<int>(idx_it->second)] = RolFuncion{c.name, "", false};
+                        auto& nombres = cn.ctor_params[ct.params.size()];
+                        for (const auto& p : ct.params) nombres.push_back(p.name);
+                        cn.ctor_cuerpo_simple[ct.params.size()] = std::move(asig);
+                        continue;
+                    }
+                    if (automapeo) {
+                        roles[static_cast<int>(idx_it->second)] = RolFuncion{c.name, "", false};
+                        continue;
+                    }
+                }
+            }
             roles[static_cast<int>(idx_it->second)] = RolFuncion{c.name, "", ct.has_body};
             if (!ct.has_body) {
                 auto& nombres = cn.ctor_params[ct.params.size()];
@@ -4763,6 +4858,15 @@ std::string string_runtime_prelude() {
         "static bool lux_str_contains(const std::string& s, const std::string& n) {\n"
         "    return s.find(n) != std::string::npos;\n"
         "}\n"
+        // el argumento puede ser un Value (un carácter de un bucle sobre un string, una concatenación
+        // que el comprobador no tipa): se pasa a texto como hace el bytecode
+        "static bool lux_str_starts_with(const std::string& s, const lux_script::Value& n) { return lux_str_starts_with(s, n.to_string()); }\n"
+        "static bool lux_str_ends_with(const std::string& s, const lux_script::Value& n) { return lux_str_ends_with(s, n.to_string()); }\n"
+        "static bool lux_str_contains(const std::string& s, const lux_script::Value& n) { return lux_str_contains(s, n.to_string()); }\n"
+        "static bool lux_str_starts_with(const lux_script::Value& s, const std::string& n) { return lux_str_starts_with(s.to_string(), n); }\n"
+        "static bool lux_str_contains(const lux_script::Value& s, const std::string& n) { return lux_str_contains(s.to_string(), n); }\n"
+        "static bool lux_str_starts_with(const lux_script::Value& s, const lux_script::Value& n) { return lux_str_starts_with(s.to_string(), n.to_string()); }\n"
+        "static bool lux_str_contains(const lux_script::Value& s, const lux_script::Value& n) { return lux_str_contains(s.to_string(), n.to_string()); }\n"
         // lux_script::utf8_upper/lower (value.hpp, already included -- see
         // this file's header comment) is called directly rather than
         // reimplemented here, the same as lux_json_len() calls
@@ -5050,6 +5154,14 @@ std::string route_runtime_prelude() {
     // tenga pinta de numero decimal, para que --native nunca acepte (o
     // rechace) un valor que bytecode habria tratado distinto.
     return
+        "template <class F> lux::Task<lux_script::Value> lux_y_async(lux_script::Value a, F f) {\n"
+        "    if (!a.truthy()) co_return a;\n"
+        "    co_return co_await f();\n"
+        "}\n"
+        "template <class F> lux::Task<lux_script::Value> lux_o_async(lux_script::Value a, F f) {\n"
+        "    if (a.truthy()) co_return a;\n"
+        "    co_return co_await f();\n"
+        "}\n"
         // The module's tables (NativeModule::bind), for every NativeCtx a
         // route builds: a map(f) callback or a render() needs them.
         "static decltype(lux_script::NativeCtx::functions) g_lux_functions = nullptr;\n"
@@ -5074,7 +5186,7 @@ std::string route_runtime_prelude() {
         "}\n"
         // generate_native_template: a field of a Dict in place (null if it is
         // not there), or nullptr when the VM has to say why it cannot be read.
-        "static const Value lux_tpl_none;\n"
+        "static const Value lux_tpl_none{};\n"
         // `hint`: where this {{ }} found its key last time -- rows built from
         // one literal keep their keys in the same order. The key's length is
         // a constant, so the compare is a couple of loads, not a memcmp call.
@@ -5206,6 +5318,12 @@ std::string route_runtime_prelude() {
         // NativeCtx over the route's req/res, a failure raised.
         "inline bool lux_answered(lux::Response& res, const lux_script::NativeCtx& c) {\n"
         "    return res.is_committed() || c.response_written;\n"
+        "}\n"
+        "template <LuxLit M, LuxLit F> inline int lux_mid() {\n"
+        "    static const int id = lux_script::BuiltinModuleRegistry::instance().id_of(\n"
+        "        std::string(M.s, sizeof(M.s) - 1), std::string(F.s, sizeof(F.s) - 1));\n"
+        "    if (id < 0) lux_native_fail(std::string(\"module function not in this build: \") + M.s + \".\" + F.s);\n"
+        "    return id;\n"
         "}\n"
         "inline Value lux_module_call(lux_script::NativeCtx& ctx, int id, std::vector<Value> args) {\n"
         "    std::string e;\n"

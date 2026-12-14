@@ -1,17 +1,19 @@
-# sync.lux — Reproducción sincronizada entre los equipos de un mismo usuario (PC ↔ móvil).
+# sync.lux — Una sola reproducción para todos los equipos del usuario (como Spotify Connect).
 #
-# Opcional (ajuste sync_playback, desde el perfil de Social) y sobre el servidor común. Cada
-# orden del reproductor publica "qué suena" (pista + ventana de cola + posición + play/pausa)
-# en PUT /playback; cada equipo pregunta cada segundo (GET /playback?since=) y, si el cambio
-# viene de otro equipo, lo aplica. Lo aplicado entra por reproductor_orden() marcado con
-# __remote, que NO se vuelve a publicar: así no hay rebotes.
+# Con el equipo vinculado a un servidor, cada orden del reproductor publica "qué suena" (pista +
+# ventana de cola + posición + play/pausa) en PUT /playback, y cada equipo escucha los cambios
+# (GET /playback, espera larga) y los aplica a su cola. Lo aplicado entra por reproductor_orden()
+# marcado con __remote, que NO se vuelve a publicar: así no hay rebotes.
+#
+# La canción SUENA solo en el equipo activo (activeDevice del servidor); los demás llevan la
+# misma cola en silencio (motor_sincronizar / el <audio> del móvil miran sync_remoto()) y sirven
+# de mando: pausar, saltar o elegir canción desde cualquiera mueve la del activo. Transferir
+# (sync_transferir) cambia el equipo activo. Si el activo se desconecta, la reproducción se da
+# por pausada y el primero que pulse play pasa a ser el activo.
 #
 # Una canción se reconoce entre equipos por id o, si no, por título + artista normalizados y
 # duración compatible (equivalente_local). Si el equipo no la tiene se crea la pista y se
 # descarga como siempre (servidor primero, yt-dlp después).
-#
-# Ajustes: sync_playback ("1" = activa), sync_modo ("both" = sonar en ambos, "here" = solo
-# suena donde se toca; aquí solo se sigue el estado en pausa), sync_device (id de este equipo).
 
 # ─── Identidad de este equipo ────────────────────────────────────────────────
 
@@ -36,7 +38,36 @@ fn string sync_nombre():
     return n == "" ? "PC" : n
 
 fn bool sync_activo():
-    return srv_sesion() and ajuste("sync_playback", "0") == "1"
+    return srv_sesion()
+
+# ¿Suena en OTRO equipo (en línea)? Entonces este no produce sonido: solo sigue y controla.
+fn bool sync_remoto():
+    if not sync_activo():
+        return false
+    string activo = state.get("sync_activo_dev", "")
+    return activo != "" and activo != sync_dispositivo() and state.get("sync_activo_online", "") == "1"
+
+# Equipo activo según el servidor (lo dicen sus respuestas a PUT y GET /playback)
+fn void sync_poner_activo(string dev, string nombre, bool en_linea):
+    state.set("sync_activo_dev", dev)
+    state.set("sync_activo_nombre", nombre)
+    state.set("sync_activo_online", en_linea ? "1" : "")
+
+# Para la interfaz: dónde suena ({ deviceId, name, here }); null sin servidor
+fn Json? sync_donde():
+    if not sync_activo():
+        return null
+    string dev = state.get("sync_activo_dev", "")
+    return { "deviceId": dev, "name": state.get("sync_activo_nombre", ""), "here": not sync_remoto() }
+
+# Posición en un equipo que no suena: la del ancla más lo transcurrido (su motor está parado)
+fn int sync_posicion_remota(string tid, int def):
+    List<string> r = state.get("sync_ref", "").split("|")
+    if len(r) < 4 or r[0] != tid:
+        return def
+    if r[3] != "1":
+        return int(r[1])
+    return int(r[1]) + (int(time.now()) - int(r[2]))
 
 # ─── Pistas ↔ identidades ────────────────────────────────────────────────────
 
@@ -85,39 +116,24 @@ fn string sync_resolver(Json t, bool crear):
         return eq
     return guardar_pista(srv_pista(t))
 
-# ─── Deriva: el desfase queda acotado ────────────────────────────────────────
+# ─── Ancla de posición ───────────────────────────────────────────────────────
 
 # Referencia compartida: dónde TIENE que estar la canción ahora (la última posición publicada o
 # aplicada, más el tiempo transcurrido). Se anota al publicar y al aplicar.
 fn void sync_ancla(string tid, int pos, bool suena):
     state.set("sync_ref", tid + "|" + str(pos) + "|" + str(int(time.now())) + "|" + (suena ? "1" : "0"))
 
-# `real` = dónde está de verdad la canción en este equipo (motor en el PC; informe del <audio> en
-# el móvil). Un salto deja el audio ~1-2 s por detrás (el búfer tarda en llenarse) y nada más lo
-# corregía: con 2 s de margen y 10 s entre correcciones queda acotado sin saltos en bucle.
-fn void sync_deriva(int real):
-    List<string> r = state.get("sync_ref", "").split("|")
-    if len(r) < 4 or r[3] != "1" or not sync_activo():
-        return
-    EstadoCola e = leer_estado_ligero()
-    if e.track_id != r[0] or e.status != "playing":
-        return
-    int esperado = int(r[1]) + (int(time.now()) - int(r[2]))
-    int dif = real > esperado ? real - esperado : esperado - real
-    if dif < 2000 or state.incr("sync_deriva", 1, 10000) != 1:
-        return
-    Json? pista = track_row_por_id(e.track_id)
-    if pista != null and jint(pista["durationMs"], 0) > 0 and esperado > jint(pista["durationMs"], 0):
-        return
-    reproductor_orden("seek", { "positionMs": esperado, "__remote": true })
-    sync_marcar_salto(esperado)
-
 # ─── Publicar (este equipo → servidor) ───────────────────────────────────────
 
 # Al final de reproductor_orden / del fin de pista del móvil. Solo deja la foto en `state`:
 # la manda sync_tick (cada 500 ms), para que un servidor lento no frene los controles.
-fn void sync_publicar(string orden, EstadoCola antes, EstadoCola despues):
+# `destino` = equipo que pasa a ser el activo ("" = el que ya lo era).
+fn void sync_publicar(string orden, EstadoCola antes, EstadoCola despues, string destino = ""):
     if despues.track_id == "" or not sync_activo():
+        return
+    # el fin de canción solo lo anuncia el equipo que suena (los demás no la oyen acabar)
+    bool auto = orden == "ended"
+    if auto and sync_remoto():
         return
     Json? t = sync_pista(despues.track_id)
     if t == null:
@@ -139,20 +155,33 @@ fn void sync_publicar(string orden, EstadoCola antes, EstadoCola despues):
         if q != null and len(cola) < 25:
             cola.add(q)
     int pos = despues.cue != antes.cue ? despues.position_ms : posicion_viva(despues)
-    # El fin de canción lo publican TODOS los equipos a la vez; el servidor se queda con el
-    # primero (kind "auto" + la pista que acabó), así no hace falta un "líder".
-    bool auto = orden == "ended"
-    # fin de cola (este equipo se paró): no se anuncia, el otro equipo puede tener más que sonar
+    # fin de cola (este equipo se paró): no se anuncia, el siguiente play decide
     if auto and despues.status != "playing":
         return
     Json cuerpo = {
-        "deviceId": sync_dispositivo(), "trackKey": sync_clave(t), "kind": auto ? "auto" : "set",
+        "trackKey": sync_clave(t), "kind": auto ? "auto" : "set", "activeDevice": destino,
         "after": auto ? sync_clave(sync_pista(antes.track_id)) : "",
         "state": { "track": t, "queue": cola, "positionMs": pos, "playing": despues.status == "playing",
                    "shuffle": despues.shuffle, "repeat": despues.repeat_mode }
     }
     state.set("sync_salida", str(cuerpo))
     sync_ancla(despues.track_id, pos, despues.status == "playing")
+
+# Que la reproducción pase a sonar en `dev` (este equipo u otro). Se manda al momento.
+fn bool sync_transferir(string dev):
+    if not sync_activo():
+        return false
+    EstadoCola e = leer_estado()
+    if dev == sync_dispositivo() and sync_remoto():
+        # pasa a sonar aquí: el motor carga desde donde va la canción (la posición del ancla)
+        int pos = posicion_viva(e)
+        sync_poner_activo(dev, sync_nombre(), true)
+        if e.track_id != "":
+            reproductor_orden("seek", { "positionMs": pos, "__remote": true })
+            e = leer_estado()
+    sync_publicar("transfer", e, e, dev)
+    sync_enviar()
+    return state.get("srv_caido", "") == ""
 
 # ─── Aplicar (servidor → este equipo) ────────────────────────────────────────
 
@@ -177,25 +206,23 @@ fn void sync_poner_flags(bool shuffle, string repeat, bool ventana_nueva):
 fn void sync_marcar_salto(int ms):
     state.set("sync_seek", str(time.now()) + ":" + str(ms))
 
-fn void sync_aplicar(Json r, bool primera):
+fn void sync_aplicar(Json r):
     Json st = r["state"]
     Json t = st["track"]
     if t == null:
         return
-    bool juega = st["playing"] == true
+    bool era_remoto = sync_remoto()
+    sync_poner_activo(jstr(r["activeDevice"], ""), jstr(r["activeName"], ""), r["activeOnline"] == true)
+    # pasa a sonar aquí: la posición se fija sí o sí (el motor estaba parado)
+    bool me_toca = era_remoto and not sync_remoto()
+    # con el equipo activo desconectado, la canción se da por pausada
+    bool juega = st["playing"] == true and r["activeOnline"] == true
     int dur = jint(t["durationMs"], 0)
     int pos = jint(st["positionMs"], 0)
     if juega:
         pos = pos + jint(r["now"], 0) - jint(r["at"], 0)
-    # un "sonando" viejo (el otro equipo se cerró) no debe arrastrarnos a media nada
-    if juega and dur > 0 and pos > dur + 3000:
-        return
     if dur > 0 and pos > dur:
         pos = dur
-    # al arrancar solo se engancha uno que esté sonando de verdad
-    if primera and not juega:
-        return
-    bool suena = juega and ajuste("sync_modo", "both") != "here"
     bool shuffle = st["shuffle"] == true
     string repeat = jstr(st["repeat"], "off")
     EstadoCola e = leer_estado_ligero()
@@ -216,10 +243,10 @@ fn void sync_aplicar(Json r, bool primera):
                 ids.add(q)
         reproductor_orden("play_track", {
             "trackId": tid, "context": { "kind": "search", "query": "", "trackIds": ids },
-            "__remote": true, "__posicion": pos, "__pausado": not suena
+            "__remote": true, "__posicion": pos, "__pausado": not juega
         })
         sync_poner_flags(shuffle, repeat, true)
-        sync_ancla(tid, pos, suena)
+        sync_ancla(tid, pos, juega)
         if pos > 1500:
             sync_marcar_salto(pos)
         return
@@ -228,15 +255,15 @@ fn void sync_aplicar(Json r, bool primera):
     int dif = local > pos ? local - pos : pos - local
     # al pausar/reanudar se alinea siempre: el aviso llega ~1 s después y, sin esto, el equipo
     # queda por delante para siempre (el móvil además solo refresca su posición cada 3 s)
-    if dif > 1000 or suena != (e.status == "playing"):
+    if me_toca or dif > 1000 or juega != (e.status == "playing"):
         reproductor_orden("seek", { "positionMs": pos, "__remote": true })
         sync_marcar_salto(pos)
-    if suena and e.status != "playing":
+    if juega and e.status != "playing":
         reproductor_orden("resume", { "__remote": true })
-    elif not suena and e.status == "playing":
+    elif not juega and e.status == "playing":
         reproductor_orden("pause", { "__remote": true })
     sync_poner_flags(shuffle, repeat, false)
-    sync_ancla(e.track_id, pos, suena)
+    sync_ancla(e.track_id, pos, juega)
 
 # ─── Bucle (events.lux, cada 500 ms) ─────────────────────────────────────────
 
@@ -246,8 +273,16 @@ fn void sync_enviar():
         return
     state.remove("sync_salida")
     Json? cuerpo = parse_json(pendiente)
-    if cuerpo != null:
-        srv("PUT", "/playback", cuerpo)
+    if cuerpo == null:
+        return
+    Json? r = srv("PUT", "/playback", cuerpo)
+    if r != null and r["status"] == 200 and jstr(r["body"]["activeDevice"], "") != "":
+        bool era_remoto = sync_remoto()
+        sync_poner_activo(jstr(r["body"]["activeDevice"], ""), jstr(r["body"]["activeName"], ""), true)
+        # play pulsado aquí con el activo desconectado: este equipo pasa a sonar desde donde va
+        if era_remoto and not sync_remoto():
+            EstadoCola e = leer_estado_ligero()
+            reproductor_orden("seek", { "positionMs": posicion_viva(e), "__remote": true })
 
 # `espera` (s): el servidor mantiene la petición abierta hasta que cambie algo (o pasen
 # `espera` s); uno antiguo ignora el parámetro y responde al instante.
@@ -262,16 +297,14 @@ fn void sync_recibir(int espera):
     if state.get("sync_salida", "") != "":
         return
     state.set("sync_rev", str(rev))
-    # lo mío ya está aplicado... salvo tras reiniciar: lo último que escribí puede seguir siendo la
-    # verdad (el otro equipo ya lo siguió) y este equipo ha arrancado en pausa
+    # lo mío ya está aplicado (salvo al arrancar: desde == 0); solo cambia quién está activo
     if jstr(r["body"]["deviceId"], "") == sync_dispositivo() and desde != 0:
+        sync_poner_activo(jstr(r["body"]["activeDevice"], ""), jstr(r["body"]["activeName"], ""), r["body"]["activeOnline"] == true)
         return
-    sync_aplicar(r["body"], desde == 0)
+    sync_aplicar(r["body"])
 
-# Escuchar al otro equipo (events.lux, cada 1 s, en su propio bloque: la petición larga no
-# debe retrasar sync_enviar). Con el servidor nuevo es una espera larga (se entera al
-# instante y no hay sondeo); si responde al momento (servidor antiguo) se espacia: 1 s
-# sonando aquí, 5 s en pausa.
+# Escuchar a los demás equipos (events.lux, cada 1 s, en su propio bloque: la petición larga no
+# debe retrasar sync_enviar). Es una espera larga: se entera al instante y no hay sondeo.
 fn void sync_escuchar_tick():
     if not sync_activo() or state.get("srv_caido", "") != "" or state.get("sync_descanso", "") != "":
         return
@@ -281,19 +314,12 @@ fn void sync_escuchar_tick():
         state.set("sync_descanso", "1", leer_estado_ligero().status == "playing" ? 900 : 4500)
 
 fn void sync_tick():
-    # En el móvil, medio segundo de sondeo no aporta nada (la deriva la mueven
-    # los informes del <audio>, cada 3 s): una pasada por segundo basta.
+    # En el móvil, medio segundo de sondeo no aporta nada: una pasada por segundo basta.
     if en_movil() and state.incr("sync_tick_movil", 1, 1000) != 1:
         return
-    # "En línea / visto hace…" de mis equipos: se anuncia siempre que haya sesión, no solo con la sincronización
-    # de reproducción activa (si no, un equipo sin sync figuraba como "visto hace 29 días" para siempre).
-    if srv_activo() and state.incr("sync_anuncio", 1, 60000) == 1:
-        srv("PUT", "/devices", { "deviceId": sync_dispositivo(), "name": sync_nombre(), "platform": en_movil() ? "android" : "desktop" })
     if not sync_activo():
         return
+    # "En línea" de mis equipos (el servidor lo usa para saber si el activo sigue ahí)
+    if srv_activo() and state.incr("sync_anuncio", 1, 30000) == 1:
+        anunciar_equipo()
     sync_enviar()
-    # en el móvil lo comprueba cada informe de posición del <audio> (movil.lux)
-    if not en_movil():
-        EstadoCola e = leer_estado_ligero()
-        if e.status == "playing":
-            sync_deriva(posicion_viva(e))

@@ -134,12 +134,18 @@ fn string? portada_por_busqueda(string tid):
             continue
         int dif = p.duration_ms - dur
         if dif < 0:
-            dif = -dif
+            dif = 0 - dif
         if dur <= 0 or p.duration_ms <= 0 or dif <= 10000:
             return mini
     return null
 
-fn Json? portada_pista_respuesta(string id):
+fn Json? portada_pista_respuesta(string id, string formato = ""):
+    # con audio: la carpeta de la canción (cover.jpg, la miniatura o la variante pedida)
+    string de_carpeta = portada_de_carpeta(id, formato)
+    if de_carpeta != "":
+        header("Content-Type", "image/jpeg")
+        header("Cache-Control", "no-cache")
+        return send_file(de_carpeta, biblioteca_raiz())
     # portada puesta a mano por el usuario (editar metadatos): manda sobre todo lo demás
     string propia = os.path_join(covers_dir(), "usercover-" + id + ".jpg")
     if os.is_file(propia):
@@ -182,16 +188,31 @@ fn Json? portada_pista_respuesta(string id):
     header("Cache-Control", "public, max-age=604800")
     return send_file(destino, covers_dir())
 
-get endpoint("/api/cover/track/:id", string id):
-    return await portada_pista_respuesta(id)
+# `f` = formato de portada (1x1-512, 16x9-1280, 4x3-640...; ver carpetas.lux). Sin él, o si la
+# canción aún no tiene esa variante, la principal.
+get endpoint("/api/cover/track/:id", string id, string f = ""):
+    Json? r = await portada_pista_respuesta(id, f)
+    # una pista con carpeta pero sin portada dentro: la de la caché recién bajada pasa a la carpeta
+    if carpeta_abs_de(id) != "" and portada_de_carpeta(id, "") == "" and os.is_file(os.path_join(covers_dir(), "track2-" + id + ".jpg")):
+        poner_portadas_carpeta(id, false)
+    return r
 
-# Portada propia de una pista (editor de metadatos): llega ya recortada, en JPEG.
-post endpoint("/api/cover/track/:id", string id, File imagen):
+# Portada propia de una pista (editor de metadatos y de portadas): llega ya recortada, en JPEG.
+# `f` = solo esa variante (recorte a mano para un formato); sin él, la principal (y se rehacen
+# las variantes a partir de ella).
+post endpoint("/api/cover/track/:id", string id, File imagen, string f = ""):
     string d = covers_dir()
     string nombre = imagen.save(d)
     if nombre == "":
         return status(500)
-    await os.move(os.path_join(d, nombre), os.path_join(d, "usercover-" + id + ".jpg"))
+    string tmp = os.path_join(d, nombre)
+    bool ok = poner_portada_propia(id, tmp, f)
+    os.remove_file(tmp)
+    if not ok:
+        return status(400)
+    escribir_meta_pista(id)
+    srv_subir_portadas(id, "")
+    tocar_biblioteca()
     return { "ok": true }
 
 # Portada de playlist: la sube el usuario (multipart) o se borra.

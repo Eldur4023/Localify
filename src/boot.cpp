@@ -4,6 +4,7 @@
 #include <lux/logger.hpp>
 #include <lux_script/schedule.hpp>
 #include <lux_script/vm.hpp>
+#include <lux_script/native_build.hpp>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -175,10 +176,13 @@ LuxServer::LuxServer(const fs::path& work_dir) {
     if (!lux_script::resolve_inputs({"."}, inputs, error)) throw std::runtime_error(error);
 
     lux_script::DiagnosticBag diags;
-    mod_ = lux_script::compile(inputs, diags);
+    // The app's native code, when this library carries it (Android built with LUX_HOST_LUX, CMakeLists.txt):
+    // no compiler at run time, so --native only when it is already inside.
+    mod_ = lux_script::compile(inputs, diags, lux_script::native_prebuilt_available());
     if (!diags.empty()) throw std::runtime_error(lux_script::format_errors(diags, mod_->files));
 
-    BOOTLOG("compilado");
+    BOOTLOG("compilado (native: %zu fn, %zu rutas) %s", mod_->native ? mod_->native->compiled() : 0,
+            mod_->native ? mod_->native->routes_compiled() : 0, mod_->native_warning.c_str());
     auto mod = mod_;
     // (sin set_templates: esta versión vendida de Lux no la tiene y la app no
     // usa templates de servidor — la UI vive en el montaje estático de public/)

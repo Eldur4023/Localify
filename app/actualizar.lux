@@ -10,7 +10,9 @@ fn string version_actual():
     string c = state.get("version_actual", "")
     if c != "":
         return c
-    string v = os.is_file("version.txt") ? (await os.read_file("version.txt")).trim() : "0.0.0"
+    string v = "0.0.0"
+    if os.is_file("version.txt"):
+        v = (await os.read_file("version.txt")).trim()
     state.set("version_actual", v)
     return v
 

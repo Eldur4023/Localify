@@ -155,7 +155,7 @@ fn double similitud(string a, string b):
             transposiciones = transposiciones + 1
         k = k + 1
 
-    double m = coincidencias
+    double m = coincidencias * 1.0
     double jaro = (m / la + m / lb + (m - transposiciones / 2.0) / m) / 3.0
 
     int prefijo = 0

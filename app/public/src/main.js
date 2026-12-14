@@ -28,7 +28,6 @@ import { mountSearchView } from "./views/search.js";
 import { alCambiarIdioma, t } from "./i18n/index.js";
 import { instalarCapturaDeErrores, mostrarError } from "./ui/error-overlay.js";
 import { vigilarActualizaciones } from "./ui/actualizacion.js";
-import { vigilarEnlaces } from "./shell/enlaces.js";
 /**
 * Quita el menú contextual del navegador donde no hay uno propio.
 *
@@ -118,7 +117,6 @@ function main() {
 	// activa solo si /api/capabilities lo dice.
 	void arrancarAudioWeb();
 	vigilarActualizaciones();
-	vigilarEnlaces();
 	const router = crearRouter(vista, {
 		home: (c) => mountHomeView(c),
 		search: (c, r) => mountSearchView(c, r),
@@ -127,8 +125,9 @@ function main() {
 		playlist: (c, r) => mountPlaylistView(c, r),
 		album: (c, r) => mountAlbumView(c, r),
 		artist: (c, r) => mountArtistView(c, r),
-		social: perezosa(() => import("./views/social.js").then((m) => m.mountSocialView)),
-		settings: perezosa(() => import("./views/settings.js").then((m) => m.mountSettingsView))
+		profile: perezosa(() => import("./views/perfil.js").then((m) => m.mountPerfilView)),
+		settings: perezosa(() => import("./views/settings.js").then((m) => m.mountSettingsView)),
+		editor: perezosa(() => import("./views/editor.js").then((m) => m.mountEditorView))
 	}, "home");
 	const sidebar = mountSidebar(barraLateral, router);
 	const topbar = mountTopBar(barraSuperior, router);
@@ -165,7 +164,8 @@ function main() {
 			case "playlist": return t("playlist.title");
 			case "search": return t("search.title");
 			case "settings": return t("settings.title");
-			case "social": return t("nav.social");
+			case "profile": return t("nav.profile");
+			case "editor": return t("editor.title");
 			case "album": return t("album.title");
 			case "artist": return t("artist.title");
 			default: return t("library.title");

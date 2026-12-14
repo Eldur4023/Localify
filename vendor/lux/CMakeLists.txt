@@ -275,11 +275,8 @@ target_compile_definitions(lux_script PRIVATE
     LUX_NATIVE_SCRIPT_LIB="$<TARGET_FILE:lux_script>"
     LUX_NATIVE_LIB="$<TARGET_FILE:lux>")
 
-# Android has no g++ to run --native with: compile the code generator out
-# (native_gen.cpp / native_build.cpp / the call in project.cpp).
-if(ANDROID)
-    target_compile_definitions(lux_script PUBLIC LUX_NO_NATIVE)
-endif()
+# Android: no g++ on the phone, but an APK built with LUX_ANDROID_NATIVE carries the app's native
+# code compiled ahead of time (native_build.cpp finds it through `lux_native_manifest`).
 
 if(LUX_SQLITE)
     find_path(SQLITE3_INC sqlite3.h)

@@ -50,6 +50,10 @@ android {
                     "-DPKG_CONFIG_EXECUTABLE=$deps/bin/pkg-config-arm64",
                     "-DCMAKE_SHARED_LINKER_FLAGS=-L$deps/lib -lcurl -lssl -lcrypto -llog -Wl,-z,max-page-size=16384 -Wl,--gc-sections -Wl,--icf=safe"
                 )
+                // El código nativo de la app (rutas y ticks en código máquina, no en la VM de bytecode): lo
+                // genera el `lux` del build de escritorio (cmake --build build --target lux-bin). Sin él, bytecode.
+                val luxHost = file("../build/vendor/lux/lux")
+                if (luxHost.canExecute()) arguments += "-DLUX_HOST_LUX=${luxHost.absolutePath}"
             }
         }
     }

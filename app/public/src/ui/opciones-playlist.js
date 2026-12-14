@@ -111,12 +111,6 @@ export function opcionesDePlaylist(p, reacciones = {}) {
 		icono: "download",
 		ejecutar: () => void playlists.download(p.id).catch((e) => mostrarError(t("playlist.download"), String(e)))
 	});
-	menu.push({
-		clave: "share",
-		etiqueta: t("social.share"),
-		icono: "users",
-		ejecutar: () => void import("./publicar-playlist.js").then((m) => m.publicarPlaylist(p))
-	});
 	// Solo si hay algo que quitar: una opción permanentemente inerte enseña a
 	// desconfiar del menú entero.
 	if (p.hasOwnCover) {

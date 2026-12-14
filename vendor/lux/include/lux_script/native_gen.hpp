@@ -145,6 +145,10 @@ struct ClaseNativa {
     // constructors without a body, by arity: the parameters they set.
     bool                                           dinamica = false;
     std::map<size_t, std::vector<std::string>>     ctor_params;
+    // A constructor whose body only does `this.campo = <parametro | literal>` (construir_clases):
+    // by arity, what each field gets -- "p<i>" (parameter i) or "=<C++ Value>" (a literal).
+    // Fields it does not name stay null, as in bytecode.
+    std::map<size_t, std::map<std::string, std::string>> ctor_cuerpo_simple;
 };
 // Por nombre de clase Lux.
 using TablaClases = std::unordered_map<std::string, ClaseNativa>;

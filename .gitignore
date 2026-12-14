@@ -24,3 +24,5 @@ android/.gradle/
 android/local.properties
 __pycache__/
 dist/
+app/.lux-native/
+.lux-native/

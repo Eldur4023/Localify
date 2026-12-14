@@ -1,16 +1,18 @@
-# server.lux — Serverify: servidor común (opcional) para clientes Localify.
+# server.lux — Serverify: servidor PERSONAL (un solo usuario) para los equipos Localify de una persona.
 #
-# Es solo un índice compartido: usuarios, perfiles, playlists como REFERENCIAS
-# (la música y las playlists reales siguen en local en cada cliente) y un
-# almacén de audio que los propios clientes rellenan tras descargar. El
-# servidor NUNCA descarga nada (ni yt-dlp ni red externa): si no tiene una
-# canción, el cliente usa su método de siempre.
+# Sincroniza entre los equipos vinculados: la biblioteca (el audio vive aquí, una carpeta por
+# canción), favoritos, playlists, historial de escucha, perfil y la reproducción (una sola canción
+# a la vez, que suena en el equipo activo y se controla desde todos, como Spotify Connect).
+# El servidor NUNCA descarga nada (ni yt-dlp ni red externa): el audio lo aportan los clientes.
 #
 #   cd server && JWT_SECRET=<secreto largo> lux server.lux     # puerto 8787
 #   SERVERIFY_HOST=<ip> limita la escucha a una interfaz (p. ej. la de Tailscale).
+#   SERVERIFY_CODE=<código> fija el código de vinculación; sin ella se genera uno en el primer
+#   arranque (data/server_code) y se escribe en el log. Cambiar el código desvincula a todos.
 #   (hay que lanzarlo desde server/: ./data y la BD cuelgan de ahí)
 #
-# Datos en ./data (serverify.db + audio/), relativo al directorio de trabajo.
+# Datos en ./data: server.db, library/<Artista>/<Título>/ (audio.<ext>, meta.json, portadas),
+# profile/ (avatar, fondo) y pcovers/ (portadas de playlists).
 
 import sqlite
 import hash
@@ -22,13 +24,13 @@ app:
     name     "Serverify"
     port     8787
     host     env("SERVERIFY_HOST", "0.0.0.0")
-    max_body "256MB"
+    max_body "512MB"
 
     jwt:
         secret env("JWT_SECRET")
 
     sqlite:
-        file "./data/serverify.db"
+        file "./data/server.db"
         pool 4
 
 on start:
@@ -39,89 +41,52 @@ on start:
     if ver == "" and os.is_file("../app/version.txt"):
         ver = (await os.read_file("../app/version.txt")).trim()
     state.set("srv_version", ver)
-    os.make_dir("data")
-    os.make_dir("data/audio")
+    os.make_dir("data/library")
+    os.make_dir("data/profile")
+    os.make_dir("data/pcovers")
+    os.make_dir("data/relay")
+    # Código de vinculación: variable de entorno, o el guardado, o uno nuevo
+    string codigo = os.getenv("SERVERIFY_CODE", "").trim()
+    if codigo == "" and os.is_file("./data/server_code"):
+        codigo = (await os.read_file("./data/server_code")).trim()
+    if codigo == "":
+        codigo = hash.random_hex(5)
+        await os.write_file("./data/server_code", codigo)
+    state.set("srv_code", codigo)
+    # huella del código en cada token: cambiar el código desvincula todos los equipos
+    state.set("srv_code_fp", hash.sha256("serverify:" + codigo).slice(0, 12))
+    log.info("Serverify: código de vinculación " + codigo)
+
     await sqlite.exec("""
-        create table if not exists users(
-            id integer primary key autoincrement,
-            username text not null unique collate nocase,
-            display_name text not null,
-            bio text not null default '',
-            pass_hash text not null,
-            created_at integer not null default (unixepoch())
+        create table if not exists profile(
+            id integer primary key check(id = 1),
+            display_name text not null default '',
+            bio text not null default ''
         )""")
-    # Qué oculta cada persona de su perfil a los demás: lista separada por comas (top, time, library)
-    if len(await sqlite.query("select 1 from pragma_table_info('users') where name = 'hide'")) == 0:
-        await sqlite.exec("alter table users add column hide text not null default ''")
-    # Administración: el primer usuario que se registra es admin. Los admins deciden quién invita,
-    # banean (banned_at: no entra ni usa la API, reversible) y nombran a otros admins.
-    if len(await sqlite.query("select 1 from pragma_table_info('users') where name = 'is_admin'")) == 0:
-        await sqlite.exec("alter table users add column is_admin integer not null default 0")
-        await sqlite.exec("alter table users add column banned_at integer")
-    # servidores de antes de los admins: el usuario más antiguo pasa a serlo
-    if len(await sqlite.query("select 1 from users where is_admin = 1")) == 0:
-        await sqlite.exec("update users set is_admin = 1 where id = (select min(id) from users)")
-    await sqlite.exec("create table if not exists server_settings(key text primary key, value text not null)")
-    # Historial: qué se hace en el servidor (Ajustes › Servidor, filtrable). `actor` guarda el nombre
-    # para que la fila siga leyéndose si la cuenta desaparece.
-    # ponytail: sin límite de tamaño; purgar lo de más de N días si la BD crece de verdad
+    await sqlite.exec("insert or ignore into profile(id) values(1)")
     await sqlite.exec("""
-        create table if not exists audit_log(
-            id integer primary key,
-            at integer not null default (unixepoch()),
-            actor text not null default '',
-            action text not null,
-            target text not null default '',
-            detail text not null default ''
+        create table if not exists devices(
+            device_id text primary key,
+            name text not null default '', platform text not null default '',
+            last_seen integer not null default 0
         )""")
-    await sqlite.exec("create index if not exists idx_audit_at on audit_log(at)")
-    await sqlite.exec("""
-        create table if not exists invites(
-            code text primary key,
-            created_by integer not null references users(id) on delete cascade,
-            created_at integer not null default (unixepoch()),
-            used_by integer references users(id) on delete set null,
-            used_at integer
-        )""")
-    await sqlite.exec("""
-        create table if not exists presence(
-            user_id integer primary key references users(id) on delete cascade,
-            title text not null default '', artist text not null default '',
-            updated_at integer not null default (unixepoch())
-        )""")
-    # Reproducción sincronizada entre equipos del mismo usuario: una sola fila (el último que
-    # escribe gana). `at` es la hora del SERVIDOR (ms) a la que `position_ms` era cierta, así
-    # el receptor extrapola sin depender de que los relojes de los equipos coincidan.
+    # Reproducción: una sola fila (el último que escribe gana). `at` es la hora del SERVIDOR (ms)
+    # a la que `position_ms` era cierta, así el receptor extrapola sin depender de los relojes.
+    # `active_device` es el equipo donde SUENA; los demás la siguen en silencio y la controlan.
     await sqlite.exec("""
         create table if not exists playback(
-            user_id integer primary key references users(id) on delete cascade,
+            id integer primary key check(id = 1),
             rev integer not null default 0,
             device_id text not null default '',
+            active_device text not null default '',
             track_key text not null default '',
             state text not null default '{}',
             at integer not null default 0
         )""")
-    await sqlite.exec("""
-        create table if not exists devices(
-            user_id integer not null references users(id) on delete cascade,
-            device_id text not null,
-            name text not null default '', platform text not null default '',
-            last_seen integer not null default 0,
-            primary key(user_id, device_id)
-        )""")
-    await sqlite.exec("""
-        create table if not exists plays(
-            user_id integer not null references users(id) on delete cascade,
-            track_id text not null,
-            played_at integer not null,
-            completed integer not null default 0,
-            primary key(user_id, track_id, played_at)
-        )""")
-    if len(await sqlite.query("select 1 from pragma_table_info('plays') where name = 'ms_played'")) == 0:
-        await sqlite.exec("alter table plays add column ms_played integer not null default 0")
-    # desde dónde sonó ({"kind":"playlist","sid":"12"}, {"kind":"album","id":...}): para el resumen del año
-    if len(await sqlite.query("select 1 from pragma_table_info('plays') where name = 'context'")) == 0:
-        await sqlite.exec("alter table plays add column context text not null default ''")
+    # Cada canción es una carpeta (dir, relativa a data/library) con audio.<ext>, meta.json y
+    # portadas. `rev` sube cada vez que se sustituye el audio (editor de curado): los demás
+    # equipos ven que su copia es vieja y la vuelven a bajar. `in_library` = está en mi biblioteca
+    # (quitarla no borra el audio: queda como caché para volver a añadirla sin subirla).
     await sqlite.exec("""
         create table if not exists tracks(
             id text primary key,
@@ -129,53 +94,33 @@ on start:
             duration_ms integer not null default 0,
             search_norm text not null default '',
             title_norm text not null default '', artist_norm text not null default '',
+            dir text not null unique,
             ext text not null, size integer not null,
-            uploaded_by integer references users(id) on delete set null,
+            rev integer not null default 1,
+            in_library integer not null default 0,
+            favorite integer not null default 0,
+            added_at integer not null default (unixepoch()),
             created_at integer not null default (unixepoch())
         )""")
     await sqlite.exec("create index if not exists idx_tracks_key on tracks(title_norm, artist_norm)")
-    # La biblioteca de cada usuario (su "nube"): qué pistas del servidor son suyas y cuáles
-    # son favoritas. El audio es compartido (tracks); esto solo dice de quién es qué.
     await sqlite.exec("""
-        create table if not exists user_tracks(
-            user_id integer not null references users(id) on delete cascade,
-            track_id text not null references tracks(id) on delete cascade,
-            favorite integer not null default 0,
-            added_at integer not null default (unixepoch()),
-            primary key(user_id, track_id)
+        create table if not exists plays(
+            track_id text not null,
+            played_at integer not null,
+            completed integer not null default 0,
+            ms_played integer not null default 0,
+            context text not null default '',
+            primary key(track_id, played_at)
         )""")
     await sqlite.exec("""
         create table if not exists playlists(
             id integer primary key,
-            owner_id integer not null references users(id) on delete cascade,
             name text not null, description text not null default '',
-            visibility text not null default 'private' check(visibility in ('public','private')),
-            collaborative integer not null default 0,
             updated_at integer not null default (unixepoch())
         )""")
-    # Playlists borradas: para que los demás equipos del usuario (y los miembros) sepan que se
-    # borró a propósito y no la vuelvan a crear al sincronizar.
-    await sqlite.exec("""
-        create table if not exists playlist_tombstones(
-            user_id integer not null references users(id) on delete cascade,
-            playlist_id integer not null,
-            primary key(user_id, playlist_id)
-        )""")
-    await sqlite.exec("""
-        create table if not exists playlist_members(
-            playlist_id integer not null references playlists(id) on delete cascade,
-            user_id integer not null references users(id) on delete cascade,
-            status text not null default 'accepted' check(status in ('pending','accepted')),
-            primary key(playlist_id, user_id)
-        )""")
-    # bases creadas antes de las invitaciones: sus miembros ya estaban dentro -> aceptados
-    List<Json> cols = await sqlite.query("pragma table_info(playlist_members)")
-    bool tiene_estado = false
-    for int i in range(0, len(cols)):
-        if str(cols[i]["name"]) == "status":
-            tiene_estado = true
-    if not tiene_estado:
-        await sqlite.exec("alter table playlist_members add column status text not null default 'accepted'")
+    # Playlists borradas: para que los demás equipos sepan que se borró a propósito y no la
+    # vuelvan a crear al sincronizar.
+    await sqlite.exec("create table if not exists playlist_tombstones(playlist_id integer primary key)")
     await sqlite.exec("""
         create table if not exists playlist_tracks(
             playlist_id integer not null references playlists(id) on delete cascade,
@@ -184,7 +129,6 @@ on start:
             title text not null, artist text not null default '', album text not null default '',
             duration_ms integer not null default 0,
             title_norm text not null default '', artist_norm text not null default '',
-            added_by integer references users(id) on delete set null,
             primary key(playlist_id, position)
         )""")
 
@@ -200,8 +144,6 @@ fn int i_of(Json j, string clave, int def):
         return def
     return int(j[clave])
 
-# Adaptadores del módulo json nativo (los mismos del app/, en versión mínima:
-# el servidor parsea respuestas de ffprobe/yt-dlp).
 fn Json? parse_json(string s):
     try:
         return json.parse(s)
@@ -223,23 +165,14 @@ fn int jint(Json j, int def):
         return def
     return int(j)
 
-fn double jdbl(Json j, double def):
-    if j == null:
-        return def
-    # como en app/json.lux: ffprobe/yt-dlp mandan números como string JSON
-    Json? n = parse_json(str(j))
-    if n == null:
-        return def
-    return n * 1.0
-
-fn int yo():
-    return int(jwt.claims["sub"])
+# el equipo del token
+fn string yo():
+    return str(jwt.claims["sub"])
 
 fn string like_esc(string s):
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-# id de pista: lo manda el cliente; solo se admite un alfabeto seguro porque
-# acaba formando una ruta de fichero
+# id de pista o de equipo: lo manda el cliente; solo se admite un alfabeto seguro
 fn bool id_valido(string id):
     if len(id) < 1 or len(id) > 64:
         return false
@@ -249,47 +182,71 @@ fn bool id_valido(string id):
             return false
     return true
 
-fn string ajuste_srv(string k, string def):
-    List<Json> r = await sqlite.query("select value from server_settings where key = ?", k)
-    return len(r) == 0 ? def : str(r[0]["value"])
-
-fn bool es_admin(int uid):
-    return len(await sqlite.query("select 1 from users where id = ? and is_admin = 1 and banned_at is null", uid)) > 0
-
-# Ajuste "invites": "everyone" (cualquiera genera códigos) o "admins"
-fn bool puede_invitar(int uid):
-    return ajuste_srv("invites", "everyone") == "everyone" or es_admin(uid)
-
-# ¿La cuenta del token sigue existiendo y sin ban? Un token firmado vale 30 días aunque banees
-# a su dueño: esto lo corta. Caché de 60 s en memoria; banear la borra al momento.
-fn bool cuenta_viva(int uid):
-    string k = "viva:" + str(uid)
-    if state.get(k, "") != "":
-        return true
-    if len(await sqlite.query("select 1 from users where id = ? and banned_at is null", uid)) == 0:
+# Nombre de una portada dentro de la carpeta de la canción: cover.jpg, thumb-16x9.jpg,
+# cover-1x1-512.jpg... (solo [a-z0-9-] y .jpg: nunca sale de la carpeta ni pisa el audio)
+fn bool portada_valida(string n):
+    if len(n) < 5 or len(n) > 48 or not n.ends_with(".jpg") or not (n.starts_with("cover") or n.starts_with("thumb")):
         return false
-    state.set(k, "1", 60000)
+    string ok = "abcdefghijklmnopqrstuvwxyz0123456789-"
+    string base = n.slice(0, len(n) - 4)
+    for int i in range(0, len(base)):
+        if not ok.contains(base.slice(i, i + 1)):
+            return false
     return true
 
-# Una línea en el historial. actor_id 0 = sin sesión (p. ej. un login fallido); `quien` lo nombra.
-fn void apuntar(int actor_id, string accion, string objetivo, string detalle, string quien = ""):
-    await sqlite.exec("insert into audit_log(actor, action, target, detail) values(coalesce((select username from users where id = ?), ?), ?, ?, ?)",
-        actor_id, quien, accion, objetivo.slice(0, 100), detalle.slice(0, 200))
+# Un trozo de ruta legible a partir de un nombre (artista, título): sin separadores ni
+# caracteres que Windows/Android no admiten, sin puntos ni espacios en los extremos.
+fn string carpeta_segura(string s, string def):
+    string malos = "/\\:*?\"<>|\n\r\t"
+    string out = ""
+    for int i in range(0, len(s)):
+        string c = s.slice(i, i + 1)
+        if malos.contains(c):
+            out += "_"
+        else:
+            out += c
+    out = out.trim()
+    while out.starts_with(".") or out.ends_with("."):
+        out = out.starts_with(".") ? out.slice(1, len(out)) : out.slice(0, len(out) - 1)
+        out = out.trim()
+    if len(out) > 80:
+        out = out.slice(0, 80).trim()
+    return out == "" ? def : out
 
-fn Json user_dto(Json u):
-    return { "username": u["username"], "displayName": u["display_name"], "bio": u["bio"], "hide": u["hide"],
-             "isAdmin": jint(u["is_admin"], 0) == 1,
-             "hasAvatar": os.is_file("./data/avatars/" + str(u["id"]) + ".jpg"),
-             "hasBanner": os.is_file("./data/banners/" + str(u["id"]) + ".jpg") }
+# Carpeta libre "<Artista>/<Título>" (con " (2)", " (3)"... si ya la usa otra canción)
+fn string carpeta_nueva(string artista, string titulo):
+    string base = carpeta_segura(artista, "Unknown artist") + "/" + carpeta_segura(titulo, "Untitled")
+    string d = base
+    int n = 2
+    while os.path_exists("./data/library/" + d) or len(await sqlite.query("select 1 from tracks where dir = ?", d)) > 0:
+        d = base + " (" + str(n) + ")"
+        n = n + 1
+    return d
 
-# ¿oculta esta persona `k` (top, time, library) a los demás?
-fn bool oculta(Json u, string k):
-    return ("," + str(u["hide"]) + ",").contains("," + k + ",")
+fn string ruta_pista(string dir):
+    return "./data/library/" + dir
 
-# Identidad de una canción: título + artista normalizados (los normaliza el
-# cliente, con la misma función que su biblioteca) y, para no mezclar versiones
-# distintas con el mismo nombre, una duración compatible (±3 s; 0 = desconocida).
-# Devuelve el id de la pista del servidor, o "" si no hay.
+# meta.json de la carpeta: lo mínimo para reconstruir la biblioteca sin la BD
+fn void escribir_meta(string id):
+    List<Json> r = await sqlite.query("select * from tracks where id = ?", id)
+    if len(r) == 0:
+        return
+    Json t = r[0]
+    Json meta = { "id": t["id"], "title": t["title"], "artist": t["artist"], "album": t["album"],
+                  "durationMs": t["duration_ms"], "titleNorm": t["title_norm"], "artistNorm": t["artist_norm"],
+                  "audio": "audio." + str(t["ext"]), "rev": t["rev"] }
+    await os.write_file(ruta_pista(str(t["dir"])) + "/meta.json", str(meta))
+
+fn string dir_de(string id):
+    List<Json> r = await sqlite.query("select dir from tracks where id = ?", id)
+    return len(r) == 0 ? "" : str(r[0]["dir"])
+
+fn string audio_de(string id):
+    List<Json> r = await sqlite.query("select dir, ext from tracks where id = ?", id)
+    return len(r) == 0 ? "" : ruta_pista(str(r[0]["dir"])) + "/audio." + str(r[0]["ext"])
+
+# Identidad de una canción: título + artista normalizados (los normaliza el cliente, con la
+# misma función que su biblioteca) y una duración compatible (±3 s; 0 = desconocida).
 fn string id_por_identidad(string titulo_norm, string artista_norm, int duracion_ms):
     if titulo_norm == "":
         return ""
@@ -301,58 +258,10 @@ fn string id_por_identidad(string titulo_norm, string artista_norm, int duracion
 
 # La pista de una referencia (por id o, si no, por identidad), "" si el servidor no la tiene
 fn string id_de_referencia(string id, string titulo_norm, string artista_norm, int duracion_ms):
-    List<Json> r = await sqlite.query("select id from tracks where id = ?", id)
-    if len(r) > 0:
+    if len(await sqlite.query("select 1 from tracks where id = ?", id)) > 0:
         return id
     return id_por_identidad(titulo_norm, artista_norm, duracion_ms)
 
-# Huella de lo que se ve en Social; cambia cuando alguien empieza o deja de escuchar algo,
-# entra una persona, se crea/toca/borra una playlist o se registra una escucha.
-fn string huella_social():
-    List<Json> r = await sqlite.query("""select
-        coalesce((select group_concat(user_id || ':' || title || ':' || artist, '|') from
-            (select user_id, title, artist from presence where title != '' and updated_at > unixepoch() - 150 order by user_id)), '')
-        || '#' || (select count(*) from users)
-        || '#' || (select count(*) || '.' || coalesce(max(updated_at), 0) from playlists)
-        || '#' || (select coalesce(max(rowid), 0) from plays) as h""")
-    return hash.sha256(str(r[0]["h"])).slice(0, 16)
-
-# nivel de acceso a una playlist: "owner" | "member" | "reader" | "" (ninguno)
-fn string acceso(int pid, int uid):
-    List<Json> p = await sqlite.query("select owner_id, visibility from playlists where id = ?", pid)
-    if len(p) == 0:
-        return ""
-    if int(p[0]["owner_id"]) == uid:
-        return "owner"
-    List<Json> m = await sqlite.query("select 1 from playlist_members where playlist_id = ? and user_id = ? and status = 'accepted'", pid, uid)
-    if len(m) > 0:
-        return "member"
-    return p[0]["visibility"] == "public" ? "reader" : ""
-
-# Una playlist es conjunta cuando su dueña invita a alguien: quien está en la lista de
-# miembros puede tocar las canciones. Nadie más (los lectores de una pública, tampoco).
-fn bool puede_editar_pistas(string nivel):
-    return nivel == "owner" or nivel == "member"
-
-fn Json playlist_resumen(Json p):
-    return {
-        "id": p["id"], "name": p["name"], "description": p["description"],
-        "visibility": p["visibility"], "collaborative": int(p["n_members"]) > 0,
-        "owner": p["owner"], "ownerName": p["owner_name"],
-        "nTracks": p["n_tracks"], "updatedAt": p["updated_at"],
-        "hasCover": os.is_file("./data/pcovers/" + str(p["id"]) + ".jpg"),
-        "coverSize": os.is_file("./data/pcovers/" + str(p["id"]) + ".jpg") ? os.file_size("./data/pcovers/" + str(p["id"]) + ".jpg") : 0
-    }
-
-fn string sql_resumen():
-    return """
-        select p.id, p.name, p.description, p.visibility, p.collaborative, p.updated_at,
-               u.username as owner, u.display_name as owner_name,
-               (select count(*) from playlist_tracks pt where pt.playlist_id = p.id) as n_tracks,
-               (select count(*) from playlist_members pm where pm.playlist_id = p.id and pm.status = 'accepted') as n_members
-        from playlists p join users u on u.id = p.owner_id """
-
-# ¿Ya está esta canción en la lista? (mismo id o misma identidad título + artista)
 fn bool ya_en_playlist(int pid, string tid, string titulo_norm, string artista_norm):
     List<Json> r = await sqlite.query("""
         select 1 from playlist_tracks where playlist_id = ?
@@ -360,55 +269,61 @@ fn bool ya_en_playlist(int pid, string tid, string titulo_norm, string artista_n
         pid, tid, titulo_norm, titulo_norm, artista_norm)
     return len(r) > 0
 
-fn void insertar_pista(int pid, Json p, int uid):
+fn void insertar_pista(int pid, Json p):
     string tid = s_of(p, "id", "")
     string tn = s_of(p, "titleNorm", "")
     string an = s_of(p, "artistNorm", "")
     if tid == "" or s_of(p, "title", "") == "" or ya_en_playlist(pid, tid, tn, an):
         return
     await sqlite.exec("""
-        insert into playlist_tracks(playlist_id, position, track_id, title, artist, album, duration_ms, title_norm, artist_norm, added_by)
-        values(?, (select coalesce(max(position) + 1, 0) from playlist_tracks where playlist_id = ?), ?, ?, ?, ?, ?, ?, ?, ?)""",
+        insert into playlist_tracks(playlist_id, position, track_id, title, artist, album, duration_ms, title_norm, artist_norm)
+        values(?, (select coalesce(max(position) + 1, 0) from playlist_tracks where playlist_id = ?), ?, ?, ?, ?, ?, ?, ?)""",
         pid, pid, tid, s_of(p, "title", ""), s_of(p, "artist", ""), s_of(p, "album", ""),
-        i_of(p, "durationMs", 0), tn, an, uid)
+        i_of(p, "durationMs", 0), tn, an)
 
-# Sustituye las pistas de una playlist por la lista dada (referencias, sin repetidas).
-fn void escribir_pistas(int pid, List<Json> pistas, int uid):
+fn void escribir_pistas(int pid, List<Json> pistas):
     await sqlite.exec("delete from playlist_tracks where playlist_id = ?", pid)
     for int i in range(0, len(pistas)):
-        insertar_pista(pid, pistas[i], uid)
+        insertar_pista(pid, pistas[i])
     await sqlite.exec("update playlists set updated_at = unixepoch() where id = ?", pid)
+
+fn Json playlist_resumen(Json p):
+    string portada = "./data/pcovers/" + str(p["id"]) + ".jpg"
+    return { "id": p["id"], "name": p["name"], "description": p["description"],
+             "nTracks": p["n_tracks"], "updatedAt": p["updated_at"],
+             "hasCover": os.is_file(portada), "coverSize": os.is_file(portada) ? os.file_size(portada) : 0 }
+
+fn string sql_resumen():
+    return """select p.id, p.name, p.description, p.updated_at,
+               (select count(*) from playlist_tracks pt where pt.playlist_id = p.id) as n_tracks
+        from playlists p """
+
+# Un equipo cuenta como en línea si ha dado señales en los últimos 75 s (lo anuncia cada 30 s
+# y cada espera larga de /playback lo renueva).
+fn bool en_linea(string dev):
+    return dev != "" and len(await sqlite.query("select 1 from devices where device_id = ? and last_seen > unixepoch() - 75", dev)) > 0
+
+# ¿El token es de un equipo vinculado con el código actual? (desvincular un equipo o cambiar el
+# código lo corta aunque el token siga firmado). Caché de 60 s; desvincular la borra.
+fn bool equipo_vivo():
+    string dev = yo()
+    if jstr(jwt.claims["k"], "") != state.get("srv_code_fp", ""):
+        return false
+    string k = "vivo:" + dev
+    if state.get(k, "") != "":
+        return true
+    if len(await sqlite.query("select 1 from devices where device_id = ?", dev)) == 0:
+        return false
+    state.set(k, "1", 60000)
+    return true
+
+fn void visto(string dev):
+    await sqlite.exec("update devices set last_seen = unixepoch() where device_id = ?", dev)
 
 # ─── Público ─────────────────────────────────────────────────────────────────
 
 get endpoint("/api/info"):
-    return { "name": "Serverify", "version": 1, "appVersion": state.get("srv_version", "") }
-
-# Enlace de invitación: http(s)://servidor:puerto/invite/<código>. Lo abre un navegador (los chats no
-# convierten en enlace un localify://), y esta página pasa a la app con localify://invite, que
-# Localify tiene registrado en PC y Android: abre Social con el servidor y el código ya puestos.
-fn string esc_html(string s):
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
-
-get endpoint("/invite/:code", string code):
-    bool es = request.headers.get("accept-language", "").lower().starts_with("es")
-    string c = esc_html(code.lower())
-    string servidor = esc_html(request.host)
-    string titulo = es ? "Invitación a Localify" : "Localify invite"
-    string h = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>" + titulo + "</title>"
-    h += "<style>body{font:16px system-ui,sans-serif;background:#121212;color:#eee;max-width:32rem;margin:15vh auto;padding:0 16px}"
-    h += "a.b{display:inline-block;background:#1ed760;color:#000;padding:.7em 1.4em;border-radius:99px;text-decoration:none;font-weight:700}"
-    h += "code{background:#2a2a2a;padding:.1em .4em;border-radius:4px}</style><h1>" + titulo + "</h1>"
-    List<Json> r = await sqlite.query("select 1 from invites where code = ? and used_by is null", code.lower())
-    if len(r) == 0:
-        h += "<p>" + (es ? "Esta invitación ya se usó o no existe." : "This invite was already used or doesn't exist.") + "</p>"
-        return html(h)
-    h += "<p>" + (es ? "Te han invitado al servidor " : "You've been invited to the server ") + "<b>" + servidor + "</b>.</p>"
-    h += "<p><a class=b href='localify://invite?server=" + servidor + "&amp;code=" + c + "'>" + (es ? "Abrir en Localify" : "Open in Localify") + "</a></p>"
-    h += "<p>" + (es ? "¿No se abre? En Localify, ve a Social, conecta con " : "Not opening? In Localify, go to Social, connect to ") + "<b>" + servidor + "</b> "
-    h += (es ? "y regístrate con el código " : "and sign up with the code ") + "<code>" + c + "</code>.</p>"
-    h += "<script>location.href=document.querySelector('a.b').href</script>"
-    return html(h)
+    return { "name": "Serverify", "version": 2, "personal": true, "appVersion": state.get("srv_version", "") }
 
 # ¿El cliente viene de la versión del servidor? /api/info, la portada pública (Discord) y el audio
 # público (el <audio> del móvil no manda cabeceras; ya va con token) no lo exigen.
@@ -419,317 +334,178 @@ fn bool version_ok():
 fn Json version_rechazo():
     return { "error": "version_mismatch", "serverVersion": state.get("srv_version", "") }.status(426)
 
-post endpoint("/api/register", Json b):
+# Vincular un equipo: el código del servidor + quién soy (deviceId, nombre, plataforma).
+post endpoint("/api/pair", Json b):
     if not version_ok():
         return version_rechazo()
-    if state.incr("reg:" + request.ip, 1, 3600000) > 20:
+    if state.incr("pair:" + request.ip, 1, 60000) > 10:
         return { "error": "rate_limited" }.status(429)
-    string user = s_of(b, "username", "").trim()
-    string pass = s_of(b, "password", "")
-    if len(user) < 3 or len(user) > 32 or len(pass) < 8 or user.contains(" ") or user.contains("/"):
+    string dev = s_of(b, "deviceId", "")
+    if not id_valido(dev):
         return { "error": "invalid" }.status(400)
-    string nombre = s_of(b, "displayName", user).trim().slice(0, 40)
-    if nombre == "":
-        nombre = user
-    # Con usuarios ya dentro, solo se entra con un código de invitación de uso único. El primer
-    # usuario de un servidor vacío no lo necesita y queda como admin.
-    string codigo = s_of(b, "inviteCode", "").trim().lower()
-    List<Json> hay = await sqlite.query("select count(*) as n from users")
-    bool exigir = int(hay[0]["n"]) > 0
-    if exigir:
-        List<Json> inv = await sqlite.query("select 1 from invites where code = ? and used_by is null", codigo)
-        if codigo == "" or len(inv) == 0:
-            return { "error": "invite_required" }.status(403)
-    string h = await hash.password(pass)
-    try:
-        await sqlite.exec("insert into users(username, display_name, pass_hash, is_admin) values(?, ?, ?, ?)", user, nombre, h, exigir ? 0 : 1)
-    catch e:
-        return { "error": "username_taken" }.status(409)
-    int id = await sqlite.last_id()
-    # shortcut: dos registros simultáneos con el mismo código podrían colarse; subir a transacción si importa
-    string invito = ""
-    if exigir:
-        await sqlite.exec("update invites set used_by = ?, used_at = unixepoch() where code = ?", id, codigo)
-        List<Json> por = await sqlite.query("select (select username from users where id = created_by) as por from invites where code = ?", codigo)
-        invito = len(por) > 0 ? jstr(por[0]["por"], "") : ""
-    apuntar(id, "register", user, exigir ? "invite " + codigo.slice(0, 4) + "… · " + invito : "admin")
-    return { "token": jwt.sign({ "sub": str(id) }, 2592000), "user": { "username": user, "displayName": nombre, "bio": "" } }.status(201)
-
-post endpoint("/api/login", Json b):
-    if not version_ok():
-        return version_rechazo()
-    if state.incr("login:" + request.ip, 1, 60000) > 10:
-        return { "error": "rate_limited" }.status(429)
-    List<Json> r = await sqlite.query("select * from users where username = ?", s_of(b, "username", ""))
-    # misma respuesta para usuario inexistente y contraseña errónea
-    if len(r) == 0 or not await hash.verify(s_of(b, "password", ""), str(r[0]["pass_hash"])):
-        apuntar(0, "login_failed", s_of(b, "username", ""), request.ip, s_of(b, "username", "").slice(0, 32))
-        return { "error": "bad_credentials" }.status(401)
-    if r[0]["banned_at"] != null:
-        apuntar(int(r[0]["id"]), "login_banned", str(r[0]["username"]), request.ip)
-        return { "error": "banned" }.status(403)
-    apuntar(int(r[0]["id"]), "login", str(r[0]["username"]), request.ip)
-    return { "token": jwt.sign({ "sub": str(r[0]["id"]) }, 2592000), "user": user_dto(r[0]) }
+    if not hash.equal(s_of(b, "code", "").trim().lower(), state.get("srv_code", "").lower()):
+        log.warn("Serverify: intento de vinculación con código erróneo desde " + request.ip)
+        return { "error": "bad_code" }.status(401)
+    await sqlite.exec("""insert into devices(device_id, name, platform, last_seen) values(?, ?, ?, unixepoch())
+        on conflict(device_id) do update set name = excluded.name, platform = excluded.platform, last_seen = unixepoch()""",
+        dev, s_of(b, "name", "").slice(0, 60), s_of(b, "platform", "").slice(0, 20))
+    state.remove("vivo:" + dev)
+    log.info("Serverify: equipo vinculado " + s_of(b, "name", dev) + " (" + request.ip + ")")
+    # 10 años: la revocación es desvincular el equipo o cambiar el código
+    return { "token": jwt.sign({ "sub": dev, "k": state.get("srv_code_fp", "") }, 315360000) }.status(201)
 
 # Portada de una pista, pública (sin token): Discord la descarga desde sus servidores.
 # Solo sirve la imagen, nunca el audio.
 get endpoint("/api/pub/cover/:id", string id):
-    if not id_valido(id) or not os.is_file("./data/tcovers/" + id + ".jpg"):
+    string d = id_valido(id) ? dir_de(id) : ""
+    if d == "":
         return status(404)
-    return send_file("./data/tcovers/" + id + ".jpg")
+    List<string> preferidas = ["cover-1x1-512.jpg", "cover.jpg", "thumb-16x9.jpg"]
+    for int i in range(0, len(preferidas)):
+        if os.is_file(ruta_pista(d) + "/" + preferidas[i]):
+            return send_file(ruta_pista(d) + "/" + preferidas[i])
+    return status(404)
 
 # Streaming para el <audio> del móvil, que no puede mandar cabeceras: lleva un token corto
 # (el que da POST /stream-token) en la URL. Solo vale para esto, no abre el resto de la API.
 get endpoint("/api/pub/audio/:id", string id, string token = ""):
     Json c = jwt.verify(token)
-    if c == null or jstr(c["use"], "") != "stream" or not cuenta_viva(int(c["sub"])):
+    if c == null or jstr(c["use"], "") != "stream" or jstr(c["k"], "") != state.get("srv_code_fp", ""):
         return status(401)
-    List<Json> r = await sqlite.query("select ext from tracks where id = ?", id)
-    if len(r) == 0 or not id_valido(id):
+    string ruta = id_valido(id) ? audio_de(id) : ""
+    if ruta == "" or not os.is_file(ruta):
         return status(404)
-    return send_file("./data/audio/" + id + "." + str(r[0]["ext"]))
+    return send_file(ruta)
 
 # ─── Autenticado ─────────────────────────────────────────────────────────────
 
 group("/api"):
     require version_ok() else version_rechazo()
     require jwt.valid else status(401)
-    require cuenta_viva(yo()) else status(401)
+    require equipo_vivo() else status(401)
 
     # token de 6 h para /pub/audio (ver arriba)
     post endpoint("/stream-token"):
-        return { "token": jwt.sign({ "sub": str(yo()), "use": "stream" }, 21600) }
+        return { "token": jwt.sign({ "sub": yo(), "use": "stream", "k": state.get("srv_code_fp", "") }, 21600) }
 
-    # ── invitaciones ──
-    # Códigos de un solo uso: los genera cualquiera o solo los admins (ajuste "invites").
-    # Quien no es admin, máx. 5 sin usar a la vez.
-    get endpoint("/invites"):
-        return await sqlite.query("select code, created_at from invites where created_by = ? and used_by is null order by created_at", yo())
-
-    post endpoint("/invites"):
-        if not puede_invitar(yo()):
-            return { "error": "forbidden" }.status(403)
-        List<Json> n = await sqlite.query("select count(*) as n from invites where created_by = ? and used_by is null", yo())
-        if int(n[0]["n"]) >= 5 and not es_admin(yo()):
-            return { "error": "too_many" }.status(429)
-        string codigo = hash.random_hex(6)
-        await sqlite.exec("insert into invites(code, created_by) values(?, ?)", codigo, yo())
-        apuntar(yo(), "invite_create", "", codigo.slice(0, 4) + "…")
-        return { "code": codigo }.status(201)
-
+    # ── perfil ──
     get endpoint("/me"):
-        List<Json> r = await sqlite.query("select * from users where id = ?", yo())
-        if len(r) == 0:
-            return status(401)
-        return user_dto(r[0])
+        List<Json> r = await sqlite.query("select display_name, bio from profile where id = 1")
+        Json dto = { "displayName": r[0]["display_name"], "bio": r[0]["bio"],
+                     "hasAvatar": os.is_file("./data/profile/avatar.jpg"), "hasBanner": os.is_file("./data/profile/banner.jpg") }
+        # escaparate: lo más escuchado y el tiempo escuchado (90 días)
+        List<Json> top = await sqlite.query("""
+            select t.id, t.title, t.artist, sum(p.ms_played) as n from plays p join tracks t on t.id = p.track_id
+            where p.played_at > unixepoch() - 7776000
+            group by p.track_id order by n desc, max(p.played_at) desc limit 8""")
+        List<Json> tops = []
+        for int i in range(0, len(top)):
+            tops.add({ "id": top[i]["id"], "title": top[i]["title"], "artist": top[i]["artist"], "ms": top[i]["n"] })
+        dto["topTracks"] = tops
+        List<Json> tot = await sqlite.query("select coalesce(sum(ms_played), 0) as n from plays where played_at > unixepoch() - 7776000")
+        dto["listenedMs"] = tot[0]["n"]
+        List<Json> nt = await sqlite.query("select count(*) as n from tracks where in_library = 1")
+        dto["nTracks"] = nt[0]["n"]
+        return dto
 
     put endpoint("/me", Json b):
-        await sqlite.exec("update users set display_name = coalesce(nullif(?, ''), display_name), bio = ? where id = ?",
-            s_of(b, "displayName", "").trim().slice(0, 40), s_of(b, "bio", "").slice(0, 160), yo())
-        List<Json> r = await sqlite.query("select * from users where id = ?", yo())
-        return user_dto(r[0])
-
-    # privacidad del perfil: { hide: ["top", "time", "library"] } = lo que los demás NO ven
-    put endpoint("/me/privacy", Json b):
-        List<string> validas = ["top", "time", "library"]
-        List<string> quedan = []
-        List<Json> pedidas = b["hide"] == null ? [] : b["hide"]
-        for int i in range(0, len(pedidas)):
-            string k = str(pedidas[i])
-            if not validas.contains(k):
-                return { "error": "invalid" }.status(400)
-            if not quedan.contains(k):
-                quedan.add(k)
-        await sqlite.exec("update users set hide = ? where id = ?", quedan.join(","), yo())
+        await sqlite.exec("update profile set display_name = ?, bio = ? where id = 1",
+            s_of(b, "displayName", "").trim().slice(0, 40), s_of(b, "bio", "").slice(0, 160))
         return status(204)
 
-    # foto de perfil (la sube su dueño; la ven todos los usuarios)
-    put endpoint("/me/avatar", File avatar):
-        if avatar.size < 100:
+    # foto de perfil y fondo (imagen ancha)
+    put endpoint("/me/:kind", string kind, File image):
+        if (kind != "avatar" and kind != "banner") or image.size < 100:
             return { "error": "invalid" }.status(400)
-        os.make_dir("data/avatars")
-        # save() NO sobrescribe: si ya hay foto crea "<id>-xxxx.jpg" y se seguía sirviendo la vieja
-        os.remove_file("./data/avatars/" + str(yo()) + ".jpg")
-        avatar.save("./data/avatars", str(yo()) + ".jpg")
+        # save() NO sobrescribe: si ya hay una crea "<nombre>-xxxx.jpg" y se seguía sirviendo la vieja
+        os.remove_file("./data/profile/" + kind + ".jpg")
+        image.save("./data/profile", kind + ".jpg")
         return status(204)
 
-    get endpoint("/users/:name/avatar", string name):
-        List<Json> r = await sqlite.query("select id from users where username = ?", name)
-        if len(r) == 0 or not os.is_file("./data/avatars/" + str(r[0]["id"]) + ".jpg"):
+    get endpoint("/me/:kind", string kind):
+        if (kind != "avatar" and kind != "banner") or not os.is_file("./data/profile/" + kind + ".jpg"):
             return status(404)
-        return send_file("./data/avatars/" + str(r[0]["id"]) + ".jpg")
+        return send_file("./data/profile/" + kind + ".jpg")
 
-    # fondo del perfil (imagen ancha; la sube su dueño y la ven todos)
-    put endpoint("/me/banner", File banner):
-        if banner.size < 100:
-            return { "error": "invalid" }.status(400)
-        os.make_dir("data/banners")
-        os.remove_file("./data/banners/" + str(yo()) + ".jpg")   # save() no sobrescribe (ver /me/avatar)
-        banner.save("./data/banners", str(yo()) + ".jpg")
+    delete endpoint("/me/:kind", string kind):
+        if kind == "avatar" or kind == "banner":
+            os.remove_file("./data/profile/" + kind + ".jpg")
         return status(204)
 
-    # Borrar mi cuenta: pide la contraseña. Se va todo lo mío (perfil, playlists, biblioteca, escuchas,
-    # códigos); el audio que subí se queda en el servidor. Si era el último admin, pasa a serlo la
-    # cuenta activa más antigua (un servidor con gente no se queda sin admin).
-    post endpoint("/me/delete", Json b):
-        List<Json> r = await sqlite.query("select * from users where id = ?", yo())
-        # 403 y no 401: un 401 es "sesión caducada" y el cliente tiraría el token
-        if len(r) == 0 or not await hash.verify(s_of(b, "password", ""), str(r[0]["pass_hash"])):
-            return { "error": "bad_password" }.status(403)
-        apuntar(yo(), "account_delete", str(r[0]["username"]), "")
-        await sqlite.exec("delete from users where id = ?", yo())
-        os.remove_file("./data/avatars/" + str(yo()) + ".jpg")
-        os.remove_file("./data/banners/" + str(yo()) + ".jpg")
-        state.remove("viva:" + str(yo()))
-        if len(await sqlite.query("select 1 from users where is_admin = 1 and banned_at is null")) == 0:
-            await sqlite.exec("update users set is_admin = 1 where id = (select min(id) from users where banned_at is null)")
-        return status(204)
-
-    delete endpoint("/me/banner"):
-        os.remove_file("./data/banners/" + str(yo()) + ".jpg")
-        return status(204)
-
-    get endpoint("/users/:name/banner", string name):
-        List<Json> r = await sqlite.query("select id from users where username = ?", name)
-        if len(r) == 0 or not os.is_file("./data/banners/" + str(r[0]["id"]) + ".jpg"):
-            return status(404)
-        return send_file("./data/banners/" + str(r[0]["id"]) + ".jpg")
-
-    # ── escuchando ahora ──
-    # El cliente avisa al cambiar de canción (title vacío = parado) y repite cada
-    # minuto mientras suena; pasados 150 s sin aviso se considera que no escucha.
-    put endpoint("/presence", Json b):
-        await sqlite.exec("""insert into presence(user_id, title, artist, updated_at) values(?, ?, ?, unixepoch())
-            on conflict(user_id) do update set title = excluded.title, artist = excluded.artist, updated_at = unixepoch()""",
-            yo(), s_of(b, "title", "").slice(0, 200), s_of(b, "artist", "").slice(0, 200))
-        return status(204)
-
-    # Social en tiempo real: huella de lo que se ve en Social (quién escucha qué, personas,
-    # playlists, escuchas). Misma espera larga que /playback: responde en cuanto cambia la
-    # huella respecto a `since` (o 204 pasados `wait` s, máx. 25). El aviso de cada minuto
-    # mientras suena no la cambia; dejar de sonar 150 s sí.
-    get endpoint("/activity", string since = "", int wait = 0):
-        int hasta = int(time.now()) + (wait > 25 ? 25 : (wait < 0 ? 0 : wait)) * 1000
-        string rev = huella_social()
-        while rev == since and int(time.now()) < hasta:
-            await sleep(400)
-            rev = huella_social()
-        if rev == since:
-            return status(204)
-        return { "rev": rev }
-
-    # ── reproducción sincronizada ──
-    # PUT: un equipo publica lo que suena (pista + ventana de cola + posición + play/pausa).
-    # kind "auto" = avance por fin de canción: lo mandan TODOS los equipos a la vez, y solo vale
-    # el primero (`after` es la pista que acabó; si el estado ya pasó de ella, se ignora).
-    put endpoint("/playback", Json b):
-        string dev = s_of(b, "deviceId", "")
-        if not id_valido(dev):
-            return { "error": "invalid" }.status(400)
-        string clave = s_of(b, "trackKey", "").slice(0, 200)
-        if len(str(b["state"])) > 20000:
-            return { "error": "too_large" }.status(413)
-        List<Json> r = await sqlite.query("select rev, track_key from playback where user_id = ?", yo())
-        if len(r) > 0 and s_of(b, "kind", "set") == "auto" and str(r[0]["track_key"]) != s_of(b, "after", ""):
-            return { "rev": r[0]["rev"], "ignored": true }
-        int ahora = int(time.now())
-        await sqlite.exec("""insert into playback(user_id, rev, device_id, track_key, state, at) values(?, 1, ?, ?, ?, ?)
-            on conflict(user_id) do update set rev = rev + 1, device_id = excluded.device_id,
-                track_key = excluded.track_key, state = excluded.state, at = excluded.at""",
-            yo(), dev, clave, str(b["state"]), ahora)
-        r = await sqlite.query("select rev from playback where user_id = ?", yo())
-        return { "rev": r[0]["rev"], "now": ahora }
-
-    # GET: 204 si no hay nada nuevo desde `since`. Con `wait` (s, máx. 25) la petición espera a
-    # que cambie la revisión y responde en cuanto cambia (sin sondeo del cliente); sin `wait`, al instante.
-    get endpoint("/playback", int since = 0, int wait = 0):
-        int hasta = int(time.now()) + (wait > 25 ? 25 : (wait < 0 ? 0 : wait)) * 1000
-        List<Json> r = await sqlite.query("select rev, device_id, state, at from playback where user_id = ?", yo())
-        while (len(r) == 0 or int(r[0]["rev"]) == since) and int(time.now()) < hasta:
-            await sleep(400)
-            r = await sqlite.query("select rev, device_id, state, at from playback where user_id = ?", yo())
-        if len(r) == 0 or int(r[0]["rev"]) == since:
-            return status(204)
-        Json st = parse_json(str(r[0]["state"]))
-        return { "rev": r[0]["rev"], "deviceId": r[0]["device_id"], "at": r[0]["at"],
-                 "now": int(time.now()), "state": st == null ? {} : st }
-
-    # los equipos se anuncian (nombre + plataforma) y se listan en el perfil
+    # ── equipos ──
+    # Se anuncian (nombre + plataforma) cada 30 s: es lo que dice cuáles están en línea.
     put endpoint("/devices", Json b):
-        string dev = s_of(b, "deviceId", "")
-        if not id_valido(dev):
-            return { "error": "invalid" }.status(400)
-        await sqlite.exec("""insert into devices(user_id, device_id, name, platform, last_seen) values(?, ?, ?, ?, unixepoch())
-            on conflict(user_id, device_id) do update set name = excluded.name, platform = excluded.platform, last_seen = unixepoch()""",
-            yo(), dev, s_of(b, "name", "").slice(0, 60), s_of(b, "platform", "").slice(0, 20))
+        await sqlite.exec("update devices set name = ?, platform = ?, last_seen = unixepoch() where device_id = ?",
+            s_of(b, "name", "").slice(0, 60), s_of(b, "platform", "").slice(0, 20), yo())
         return status(204)
 
     get endpoint("/devices"):
-        List<Json> r = await sqlite.query("""select device_id, name, platform, last_seen,
-            (unixepoch() - last_seen) as ago from devices where user_id = ? order by last_seen desc limit 20""", yo())
+        List<Json> r = await sqlite.query("""select device_id, name, platform, (unixepoch() - last_seen) as ago
+            from devices order by last_seen desc limit 50""")
+        List<Json> pb = await sqlite.query("select active_device from playback where id = 1")
+        string activo = len(pb) > 0 ? str(pb[0]["active_device"]) : ""
         List<Json> out = []
         for int i in range(0, len(r)):
             out.add({ "deviceId": r[i]["device_id"], "name": r[i]["name"], "platform": r[i]["platform"],
-                      "agoS": r[i]["ago"] })
+                      "agoS": r[i]["ago"], "online": int(r[i]["ago"]) <= 75, "active": str(r[i]["device_id"]) == activo })
         return out
 
-    # equipo dado de baja a mano desde el perfil
+    # desvincular un equipo (el suyo o cualquier otro: todos son de la misma persona)
     delete endpoint("/devices/:id", string id):
-        await sqlite.exec("delete from devices where user_id = ? and device_id = ?", yo(), id)
+        await sqlite.exec("delete from devices where device_id = ?", id)
+        state.remove("vivo:" + id)
         return status(204)
 
-    # ── usuarios (Social) ──
-    get endpoint("/users"):
-        List<Json> r = await sqlite.query("""
-            select u.username, u.display_name, u.bio,
-                   (select count(*) from playlists p where p.owner_id = u.id and p.visibility = 'public') as n_playlists,
-                   case when instr(',' || u.hide || ',', ',library,') > 0 and u.id != ? then null else (select count(*) from user_tracks ut where ut.user_id = u.id) end as n_tracks,
-                   u.id,
-                   (select title from presence x where x.user_id = u.id and x.updated_at > unixepoch() - 150) as np_title,
-                   (select artist from presence x where x.user_id = u.id and x.updated_at > unixepoch() - 150) as np_artist
-            from users u where u.banned_at is null order by u.display_name collate nocase""", yo())
-        List<Json> out = []
-        for int i in range(0, len(r)):
-            out.add({ "username": r[i]["username"], "displayName": r[i]["display_name"], "bio": r[i]["bio"],
-                      "nPlaylists": r[i]["n_playlists"], "nTracks": r[i]["n_tracks"],
-                      "hasAvatar": os.is_file("./data/avatars/" + str(r[i]["id"]) + ".jpg") })
-            if jstr(r[i]["np_title"], "") != "":
-                out[i]["nowPlaying"] = { "title": r[i]["np_title"], "artist": r[i]["np_artist"] }
-        return out
+    # ── reproducción (una canción, sonando en el equipo activo) ──
+    # PUT: un equipo publica lo que suena (pista + ventana de cola + posición + play/pausa).
+    # `activeDevice` lo cambia (transferir la reproducción); sin él se conserva el activo, salvo
+    # que no haya o esté desconectado: entonces pasa a ser este equipo.
+    # kind "auto" = avance por fin de canción: solo vale el del equipo activo, y solo si el estado
+    # sigue en la pista que acabó (`after`).
+    put endpoint("/playback", Json b):
+        string dev = yo()
+        string clave = s_of(b, "trackKey", "").slice(0, 200)
+        if len(str(b["state"])) > 20000:
+            return { "error": "too_large" }.status(413)
+        visto(dev)
+        List<Json> r = await sqlite.query("select rev, track_key, active_device from playback where id = 1")
+        string activo = len(r) > 0 ? str(r[0]["active_device"]) : ""
+        if s_of(b, "kind", "set") == "auto" and len(r) > 0 and (str(r[0]["track_key"]) != s_of(b, "after", "") or (activo != "" and activo != dev)):
+            return { "rev": r[0]["rev"], "ignored": true, "activeDevice": activo }
+        string pedido = s_of(b, "activeDevice", "")
+        if pedido != "" and len(await sqlite.query("select 1 from devices where device_id = ?", pedido)) > 0:
+            activo = pedido
+        elif activo == "" or not en_linea(activo):
+            activo = dev
+        int ahora = int(time.now())
+        await sqlite.exec("""insert into playback(id, rev, device_id, active_device, track_key, state, at) values(1, 1, ?, ?, ?, ?, ?)
+            on conflict(id) do update set rev = rev + 1, device_id = excluded.device_id, active_device = excluded.active_device,
+                track_key = excluded.track_key, state = excluded.state, at = excluded.at""",
+            dev, activo, clave, str(b["state"]), ahora)
+        r = await sqlite.query("select rev from playback where id = 1")
+        List<Json> nombre = await sqlite.query("select name from devices where device_id = ?", activo)
+        return { "rev": r[0]["rev"], "now": ahora, "activeDevice": activo, "activeName": len(nombre) > 0 ? nombre[0]["name"] : "" }
 
-    get endpoint("/users/:name", string name):
-        List<Json> r = await sqlite.query("select * from users where username = ? and banned_at is null", name)
-        if len(r) == 0:
-            return status(404)
-        List<Json> ps = await sqlite.query(sql_resumen() + " where p.owner_id = ? and p.visibility = 'public' order by p.updated_at desc", int(r[0]["id"]))
-        List<Json> pl = []
-        for int i in range(0, len(ps)):
-            pl.add(playlist_resumen(ps[i]))
-        Json dto = user_dto(r[0])
-        dto["playlists"] = pl
-        # escaparate: lo más escuchado y el tiempo escuchado (90 días). Si la persona los oculta, ni se calculan ni
-        # salen en la respuesta; su dueño siempre ve los suyos.
-        bool propio = int(r[0]["id"]) == yo()
-        if propio:
-            dto["canInvite"] = puede_invitar(yo())
-        if propio or not oculta(r[0], "top"):
-            List<Json> top = await sqlite.query("""
-                select t.id, t.title, t.artist, sum(p.ms_played) as n from plays p join tracks t on t.id = p.track_id
-                where p.user_id = ? and p.played_at > unixepoch() - 7776000
-                group by p.track_id order by n desc, max(p.played_at) desc limit 8""", int(r[0]["id"]))
-            List<Json> tops = []
-            for int i in range(0, len(top)):
-                tops.add({ "id": top[i]["id"], "title": top[i]["title"], "artist": top[i]["artist"], "ms": top[i]["n"] })
-            dto["topTracks"] = tops
-        if propio or not oculta(r[0], "time"):
-            List<Json> tot = await sqlite.query("select coalesce(sum(ms_played), 0) as n from plays where user_id = ? and played_at > unixepoch() - 7776000", int(r[0]["id"]))
-            dto["listenedMs"] = tot[0]["n"]
-        List<Json> np = await sqlite.query("select title, artist from presence where user_id = ? and title != '' and updated_at > unixepoch() - 150", int(r[0]["id"]))
-        if len(np) > 0:
-            dto["nowPlaying"] = { "title": np[0]["title"], "artist": np[0]["artist"] }
-        return dto
+    # GET: 204 si no hay nada nuevo desde `since`. Con `wait` (s, máx. 25) la petición espera a
+    # que cambie la revisión y responde en cuanto cambia (sin sondeo del cliente).
+    get endpoint("/playback", int since = 0, int wait = 0):
+        visto(yo())
+        int hasta = int(time.now()) + (wait > 25 ? 25 : (wait < 0 ? 0 : wait)) * 1000
+        string sql = "select rev, device_id, active_device, state, at from playback where id = 1"
+        List<Json> r = await sqlite.query(sql)
+        while (len(r) == 0 or int(r[0]["rev"]) == since) and int(time.now()) < hasta:
+            await sleep(400)
+            r = await sqlite.query(sql)
+        if len(r) == 0 or int(r[0]["rev"]) == since:
+            return status(204)
+        Json st = parse_json(str(r[0]["state"]))
+        string activo = str(r[0]["active_device"])
+        List<Json> nombre = await sqlite.query("select name from devices where device_id = ?", activo)
+        return { "rev": r[0]["rev"], "deviceId": r[0]["device_id"], "activeDevice": activo,
+                 "activeName": len(nombre) > 0 ? nombre[0]["name"] : "", "activeOnline": en_linea(activo), "at": r[0]["at"],
+                 "now": int(time.now()), "state": st == null ? {} : st }
 
-    # ── catálogo de audio ──
+    # ── biblioteca: audio ──
     # q llega ya normalizado por el cliente (misma normalización que su BD local)
     get endpoint("/tracks/search", string q = "", int limit = 20):
         List<string> t = []
@@ -737,35 +513,26 @@ group("/api"):
         for int i in range(0, len(crudo)):
             if crudo[i] != "":
                 t.add(crudo[i])
+        if len(t) == 0:
+            return []
         List<string> p = []
         for int i in range(0, 6):
             p.add(i < len(t) ? "%" + like_esc(t[i]) + "%" : "%")
-        if len(t) == 0:
-            return []
         if limit > 50:
             limit = 50
         List<Json> r = await sqlite.query("""
-            select id, title, artist, album, duration_ms, title_norm, artist_norm from tracks
+            select id, title, artist, album, duration_ms from tracks
             where search_norm like ? escape '\\' and search_norm like ? escape '\\' and search_norm like ? escape '\\'
               and search_norm like ? escape '\\' and search_norm like ? escape '\\' and search_norm like ? escape '\\'
-            order by created_at limit ?""", p[0], p[1], p[2], p[3], p[4], p[5], limit * 3)
+            order by in_library desc, created_at limit ?""", p[0], p[1], p[2], p[3], p[4], p[5], limit)
         List<Json> out = []
-        List<string> vistas = []
         for int i in range(0, len(r)):
-            if len(out) >= limit:
-                break
-            # una sola fila por canción: título + artista + duración compatible
-            string clave = str(r[i]["title_norm"]) + "|" + str(r[i]["artist_norm"]) + "|" + str(int(r[i]["duration_ms"]) / 3000)
-            if r[i]["title_norm"] != "" and vistas.contains(clave):
-                continue
-            vistas.add(clave)
             out.add({ "id": r[i]["id"], "title": r[i]["title"], "artist": r[i]["artist"],
                       "album": r[i]["album"], "durationMs": r[i]["duration_ms"] })
         return out
 
-    # Qué pistas del cliente tiene ya el servidor, por identidad (título + artista
-    # normalizados + duración) o por id: [{id, titleNorm, artistNorm, durationMs}]
-    # -> [{id, serverId}] con serverId "" si no la tiene (hasta 200)
+    # Qué pistas del cliente tiene ya el servidor, por id o por identidad:
+    # [{id, titleNorm, artistNorm, durationMs}] -> [{id, serverId, ext, rev}] ("" si no la tiene; hasta 200)
     post endpoint("/tracks/match", Json b):
         List<Json> items = b["items"] == null ? [] : b["items"]
         List<Json> out = []
@@ -775,117 +542,159 @@ group("/api"):
             string cid = s_of(items[i], "id", "")
             string sid = id_de_referencia(cid, s_of(items[i], "titleNorm", ""), s_of(items[i], "artistNorm", ""), i_of(items[i], "durationMs", 0))
             string formato = ""
+            int rev = 0
             if sid != "":
-                List<Json> fe = await sqlite.query("select ext from tracks where id = ?", sid)
-                formato = len(fe) > 0 ? str(fe[0]["ext"]) : ""
-            out.add({ "id": cid, "serverId": sid, "ext": formato })
+                List<Json> fe = await sqlite.query("select ext, rev from tracks where id = ?", sid)
+                formato = str(fe[0]["ext"])
+                rev = int(fe[0]["rev"])
+            out.add({ "id": cid, "serverId": sid, "ext": formato, "rev": rev })
         return out
 
-    # ids que el servidor ya tiene, de una lista (hasta 100)
-    post endpoint("/tracks/have", Json b):
-        List<Json> ids = b["ids"] == null ? [] : b["ids"]
-        List<string> have = []
-        for int i in range(0, len(ids)):
-            if i >= 100:
-                break
-            List<Json> r = await sqlite.query("select 1 from tracks where id = ?", str(ids[i]))
-            if len(r) > 0:
-                have.add(str(ids[i]))
-        return have
-
     get endpoint("/tracks/:id/audio", string id):
-        List<Json> r = await sqlite.query("select ext from tracks where id = ?", id)
-        if len(r) == 0 or not id_valido(id):
+        string ruta = id_valido(id) ? audio_de(id) : ""
+        if ruta == "" or not os.is_file(ruta):
             return status(404)
-        return send_file("./data/audio/" + id + "." + str(r[0]["ext"]))
+        return send_file(ruta)
 
-    # Portada de una pista que el servidor ya tiene (la sube un cliente que la conoce).
-    put endpoint("/tracks/:id/cover", string id, File cover):
-        List<Json> r = await sqlite.query("select 1 from tracks where id = ?", id)
-        if not id_valido(id) or len(r) == 0 or cover.size < 100:
+    # Portadas de la canción (cover.jpg, thumb-16x9.jpg y sus variantes por formato y tamaño)
+    get endpoint("/tracks/:id/covers", string id):
+        string d = id_valido(id) ? dir_de(id) : ""
+        if d == "":
+            return status(404)
+        List<string>? nombres = os.list_dir(ruta_pista(d))
+        List<Json> out = []
+        if nombres != null:
+            for int i in range(0, len(nombres)):
+                if portada_valida(nombres[i]):
+                    out.add({ "name": nombres[i], "size": os.file_size(ruta_pista(d) + "/" + nombres[i]) })
+        return out
+
+    get endpoint("/tracks/:id/covers/:name", string id, string name):
+        string d = id_valido(id) and portada_valida(name) ? dir_de(id) : ""
+        if d == "" or not os.is_file(ruta_pista(d) + "/" + name):
+            return status(404)
+        return send_file(ruta_pista(d) + "/" + name)
+
+    put endpoint("/tracks/:id/covers/:name", string id, string name, File cover):
+        string d = id_valido(id) and portada_valida(name) ? dir_de(id) : ""
+        if d == "" or cover.size < 100:
             return { "error": "invalid" }.status(400)
-        os.make_dir("data/tcovers")
-        os.remove_file("./data/tcovers/" + id + ".jpg")   # save() no sobrescribe
-        cover.save("./data/tcovers", id + ".jpg")
-        return { "ok": true }
+        os.remove_file(ruta_pista(d) + "/" + name)   # save() no sobrescribe
+        cover.save(ruta_pista(d), name)
+        return status(204)
 
-    # subida: el cliente que acaba de descargar una pista la aporta al servidor
-    put endpoint("/tracks/:id", string id, File audio, string title = "", string artist = "", string album = "", int duration_ms = 0, string search_norm = "", string title_norm = "", string artist_norm = "", string ext = "opus"):
+    delete endpoint("/tracks/:id/covers/:name", string id, string name):
+        string d = id_valido(id) and portada_valida(name) ? dir_de(id) : ""
+        if d != "":
+            os.remove_file(ruta_pista(d) + "/" + name)
+        return status(204)
+
+    # Subida: el cliente aporta una pista (descargada, importada o curada). `replace` = "1"
+    # sustituye el audio de una que ya existe (editor de curado: sube `rev`).
+    put endpoint("/tracks/:id", string id, File audio, string title = "", string artist = "", string album = "", int duration_ms = 0, string search_norm = "", string title_norm = "", string artist_norm = "", string ext = "opus", string replace = ""):
         if not id_valido(id):
             return { "error": "invalid_id" }.status(400)
-        if not ["opus", "ogg", "webm", "m4a", "mp3", "flac"].contains(ext):
+        if not ["opus", "ogg", "webm", "m4a", "mp3", "flac", "wav"].contains(ext):
             return { "error": "invalid_ext" }.status(400)
         string titulo = title.trim()
         if titulo == "" or audio.size < 16384:
             return { "error": "invalid" }.status(400)
-        List<Json> ya = await sqlite.query("select 1 from tracks where id = ?", id)
-        if len(ya) > 0:
+        string d = dir_de(id)
+        if d != "" and replace != "1":
             return { "stored": false, "id": id }
-        # la misma canción subida por otra persona con otro id: no se duplica
-        string igual = id_por_identidad(title_norm, artist_norm, duration_ms)
-        if igual != "":
-            return { "stored": false, "id": igual, "duplicate": true }
-        os.remove_file("./data/audio/" + id + "." + ext)   # save() no sobrescribe (resto de un intento fallido)
-        audio.save("./data/audio", id + "." + ext)
+        if d == "":
+            # la misma canción con otro id: no se duplica
+            string igual = id_por_identidad(title_norm, artist_norm, duration_ms)
+            if igual != "" and replace != "1":
+                return { "stored": false, "id": igual, "duplicate": true }
+            d = carpeta_nueva(artist, titulo)
+        os.make_dir(ruta_pista(d))
+        # el audio nuevo entra con otro nombre y sustituye al viejo solo cuando está entero
+        os.remove_file(ruta_pista(d) + "/upload.tmp")
+        audio.save(ruta_pista(d), "upload.tmp")
+        List<Json> viejo = await sqlite.query("select ext from tracks where id = ?", id)
+        if len(viejo) > 0:
+            os.remove_file(ruta_pista(d) + "/audio." + str(viejo[0]["ext"]))
+        await os.move(ruta_pista(d) + "/upload.tmp", ruta_pista(d) + "/audio." + ext)
         await sqlite.exec("""
-            insert or ignore into tracks(id, title, artist, album, duration_ms, search_norm, title_norm, artist_norm, ext, size, uploaded_by)
-            values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            id, titulo, artist, album, duration_ms,
-            search_norm.trim(), title_norm.trim(), artist_norm.trim(), ext, audio.size, yo())
-        apuntar(yo(), "track_upload", titulo, artist)
-        return { "stored": true, "id": id }.status(201)
+            insert into tracks(id, title, artist, album, duration_ms, search_norm, title_norm, artist_norm, dir, ext, size)
+            values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            on conflict(id) do update set title = excluded.title, artist = excluded.artist, album = excluded.album,
+                duration_ms = excluded.duration_ms, search_norm = excluded.search_norm, title_norm = excluded.title_norm,
+                artist_norm = excluded.artist_norm, ext = excluded.ext, size = excluded.size, rev = rev + 1""",
+            id, titulo, artist, album, duration_ms, search_norm.trim(), title_norm.trim(), artist_norm.trim(), d, ext, audio.size)
+        escribir_meta(id)
+        List<Json> rv = await sqlite.query("select rev from tracks where id = ?", id)
+        return { "stored": true, "id": id, "rev": rv[0]["rev"] }.status(201)
+
+    # Cambiar los datos de una pista (título, artista, álbum) sin tocar el audio
+    put endpoint("/tracks/:id/meta", string id, Json b):
+        if dir_de(id) == "":
+            return status(404)
+        string titulo = s_of(b, "title", "").trim()
+        if titulo == "":
+            return { "error": "invalid" }.status(400)
+        await sqlite.exec("""update tracks set title = ?, artist = ?, album = ?, title_norm = ?, artist_norm = ?, search_norm = ?
+            where id = ?""", titulo, s_of(b, "artist", ""), s_of(b, "album", ""), s_of(b, "titleNorm", ""),
+            s_of(b, "artistNorm", ""), s_of(b, "searchNorm", ""), id)
+        escribir_meta(id)
+        return status(204)
+
+    # Borrar una pista del servidor del todo (carpeta incluida): solo la que no está en la biblioteca
+    delete endpoint("/tracks/:id", string id):
+        List<Json> r = await sqlite.query("select dir, in_library from tracks where id = ?", id)
+        if len(r) == 0:
+            return status(204)
+        if int(r[0]["in_library"]) == 1:
+            return { "error": "in_library" }.status(409)
+        os.remove_dir(ruta_pista(str(r[0]["dir"])), true)
+        await sqlite.exec("delete from tracks where id = ?", id)
+        return status(204)
 
     # ── relay de descargas ──
-    # El servidor NO toca YouTube: el cliente (móvil, sin yt-dlp) resuelve y
-    # baja los bytes con su propia IP (las URLs de googlevideo van ligadas a
-    # ella) y aquí solo se transcodifican a MP3 etiquetado para repartirlos.
-    # El cliente aporta el fichero crudo que bajó con su IP; se transcodifica
-    # a MP3 320k con etiquetas (y portada si la subió antes a /relay/:id/cover)
-    # y queda en el almacén común como un /tracks/:id más.
+    # El servidor NO toca YouTube: el móvil (sin ffmpeg) baja los bytes con su propia IP y aquí
+    # solo se pasan a un formato reproducible y etiquetado. La portada, si la hay, se sube antes
+    # a /relay/:id/cover. Opus y AAC se guardan sin recodificar; lo demás pasa a MP3 320k.
     put endpoint("/relay/:id", string id, File audio, string title = "", string artist = "", string album = "", int duration_ms = 0, string search_norm = "", string title_norm = "", string artist_norm = ""):
         if not id_valido(id):
             return { "error": "invalid_id" }.status(400)
         if title.trim() == "" or audio.size < 16384:
             return { "error": "invalid" }.status(400)
-        # una pista que ya existe no se sobrescribe (sería pisar el audio de otra persona)
-        if len(await sqlite.query("select 1 from tracks where id = ?", id)) > 0:
-            os.remove_file("./data/relay/" + id + ".jpg")
+        string portada = "./data/relay/" + id + ".jpg"
+        if dir_de(id) != "":
+            os.remove_file(portada)
             return { "stored": false, "id": id }
-        # la identidad manda: si otro cliente ya aportó esta canción, no se duplica
         string igual = id_por_identidad(title_norm, artist_norm, duration_ms)
         if igual != "":
-            os.remove_file("./data/relay/" + id + ".jpg")
+            os.remove_file(portada)
             return { "stored": false, "id": igual, "duplicate": true }
 
-        os.make_dir("data/relay")
         string raw = "./data/relay/" + id + ".raw"
-        # sin esto, reintentar tras un fallo transcodificaba el .raw VIEJO (save() no sobrescribe)
-        os.remove_file(raw)
+        os.remove_file(raw)   # save() no sobrescribe: reintentar tras un fallo usaba el .raw VIEJO
         audio.save("./data/relay", id + ".raw")
 
-        # ¿qué es lo que ha traído? (ffprobe; si falla, se asume webm)
         string contenedor = ""
-        Json pr = await os.run("ffprobe", [
-            "-v", "error", "-show_entries", "format=format_name:stream=codec_name",
-            "-of", "json", raw
-        ])
-        Json? probe = jint(pr["status"], 1) == 0 ? parse_json(jstr(pr["stdout"], "")) : null
         string codec = ""
+        Json pr = await os.run("ffprobe", ["-v", "error", "-show_entries", "format=format_name:stream=codec_name", "-of", "json", raw])
+        Json? probe = jint(pr["status"], 1) == 0 ? parse_json(jstr(pr["stdout"], "")) : null
         if probe != null:
             contenedor = jstr(jget(jget(probe, "format"), "format_name"), "")
             List<Json> flujos = probe["streams"] == null ? [] : probe["streams"]
             if len(flujos) > 0:
                 codec = str(flujos[0]["codec_name"])
 
-        os.make_dir("data/audio")
-        # Opus y AAC (lo que da YouTube) se guardan SIN recodificar: MP3 320k pesaría 2,5 veces más
-        # y añadiría otra pérdida. Lo demás sí pasa a MP3.
+        string d = carpeta_nueva(artist, title.trim())
+        os.make_dir(ruta_pista(d))
+        bool tiene_portada = os.is_file(portada) and os.file_size(portada) > 100
         bool copiar_opus = codec == "opus" and (contenedor.contains("webm") or contenedor.contains("matroska") or contenedor.contains("ogg"))
         bool copiar_aac = codec == "aac" and contenedor.contains("mp4")
         string ext_final = copiar_opus ? "opus" : (copiar_aac ? "m4a" : "mp3")
-        string destino = "./data/audio/" + id + "." + ext_final
-        string portada = "./data/relay/" + id + ".jpg"
-        bool tiene_portada = os.is_file(portada) and os.file_size(portada) > 100
+        string destino = ruta_pista(d) + "/audio." + ext_final
+        List<string> etiquetas = ["-map_metadata", "-1", "-metadata", "title=" + title.trim()]
+        if artist.trim() != "":
+            etiquetas = etiquetas + ["-metadata", "artist=" + artist.trim()]
+        if album.trim() != "":
+            etiquetas = etiquetas + ["-metadata", "album=" + album.trim()]
         bool ok = false
         if copiar_opus or copiar_aac:
             List<string> args = ["-y", "-v", "error", "-i", raw]
@@ -893,73 +702,53 @@ group("/api"):
                 args = args + ["-i", portada, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
             else:
                 args = args + ["-map", "0:a"]
-            args = args + ["-c:a", "copy", "-map_metadata", "-1", "-metadata", "title=" + title.trim()]
-            if artist.trim() != "":
-                args = args + ["-metadata", "artist=" + artist.trim()]
-            if album.trim() != "":
-                args = args + ["-metadata", "album=" + album.trim()]
+            args = args + ["-c:a", "copy"] + etiquetas
             args.add(destino)
             Json fc = await os.run("ffmpeg", args)
             ok = jint(fc["status"], 1) == 0 and os.is_file(destino) and os.file_size(destino) >= 16384
             if not ok:
-                # flujo raro: MP3 como siempre
                 os.remove_file(destino)
                 ext_final = "mp3"
-                destino = "./data/audio/" + id + ".mp3"
-                copiar_opus = false
-                copiar_aac = false
-        if copiar_opus or copiar_aac:
-            log.info("relay: " + id + " guardado sin recodificar (" + ext_final + ")")
-        elif contenedor.contains("mp3"):
-            # ya es mp3: tal cual
+                destino = ruta_pista(d) + "/audio.mp3"
+        if not ok and contenedor.contains("mp3"):
             await os.move(raw, destino)
             ok = os.is_file(destino) and os.file_size(destino) >= 16384
-        else:
+        elif not ok:
             List<string> args = ["-y", "-v", "error", "-i", raw]
             if tiene_portada:
                 args = args + ["-i", portada, "-map", "0:a", "-map", "1:v", "-c:v", "copy",
                                "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"]
             else:
                 args.add("-vn")
-            args = args + ["-c:a", "libmp3lame", "-b:a", "320k",
-                           "-id3v2_version", "3", "-write_id3v1", "1",
-                           "-map_metadata", "-1",
-                           "-metadata", "title=" + title.trim()]
-            if artist.trim() != "":
-                args = args + ["-metadata", "artist=" + artist.trim()]
-            if album.trim() != "":
-                args = args + ["-metadata", "album=" + album.trim()]
+            args = args + ["-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3", "-write_id3v1", "1"] + etiquetas
             args.add(destino)
             Json fr = await os.run("ffmpeg", args)
             ok = jint(fr["status"], 1) == 0 and os.is_file(destino) and os.file_size(destino) >= 16384
-        os.remove_file(portada)
-        if not ok:
-            os.remove_file(destino)
-            os.remove_file(raw)
-            return { "error": "transcode_failed" }.status(502)
         os.remove_file(raw)
-
+        if not ok:
+            os.remove_file(portada)
+            os.remove_dir(ruta_pista(d), true)
+            return { "error": "transcode_failed" }.status(502)
+        # la portada se queda en la carpeta de la canción
+        if tiene_portada:
+            await os.move(portada, ruta_pista(d) + "/cover.jpg")
         await sqlite.exec("""
-            insert into tracks(id, title, artist, album, duration_ms, search_norm, title_norm, artist_norm, ext, size, uploaded_by)
-            values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            on conflict(id) do update set ext = excluded.ext, size = excluded.size""",
-            id, title.trim(), artist, album, duration_ms,
-            search_norm.trim(), title_norm.trim(), artist_norm.trim(), ext_final, os.file_size(destino), yo())
-        apuntar(yo(), "track_upload", title.trim(), artist)
+            insert into tracks(id, title, artist, album, duration_ms, search_norm, title_norm, artist_norm, dir, ext, size)
+            values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            id, title.trim(), artist, album, duration_ms, search_norm.trim(), title_norm.trim(), artist_norm.trim(), d, ext_final, os.file_size(destino))
+        escribir_meta(id)
         return { "stored": true, "id": id, "ext": ext_final }.status(201)
 
-    # Portada opcional para incrustar en el relay (se sube ANTES del audio).
     put endpoint("/relay/:id/cover", string id, File cover):
         if not id_valido(id) or cover.size < 100:
             return { "error": "invalid" }.status(400)
-        os.make_dir("data/relay")
-        os.remove_file("./data/relay/" + id + ".jpg")   # save() no sobrescribe (ver /me/avatar)
+        os.remove_file("./data/relay/" + id + ".jpg")   # save() no sobrescribe
         cover.save("./data/relay", id + ".jpg")
         return { "ok": true }
 
-    # ── mi biblioteca (la nube del usuario) ──
-    # Da de alta pistas en mi biblioteca por identidad: [{id, titleNorm, artistNorm, durationMs, favorite}]
-    # -> { registered, missing: [ids de cliente que el servidor aún no tiene] }
+    # ── mi biblioteca ──
+    # Da de alta pistas por identidad: [{id, titleNorm, artistNorm, durationMs, favorite}]
+    # -> { registered, missing: [ids de cliente cuyo audio el servidor aún no tiene] }
     put endpoint("/library", Json b):
         List<Json> items = b["items"] == null ? [] : b["items"]
         int registradas = 0
@@ -973,25 +762,36 @@ group("/api"):
                 faltan.add(cid)
                 continue
             int fav = items[i]["favorite"] == true ? 1 : 0
-            await sqlite.exec("""
-                insert into user_tracks(user_id, track_id, favorite) values(?, ?, ?)
-                on conflict(user_id, track_id) do update set favorite = max(favorite, excluded.favorite)""", yo(), sid, fav)
+            await sqlite.exec("""update tracks set favorite = case when in_library = 1 then max(favorite, ?) else ? end,
+                added_at = case when in_library = 1 then added_at else unixepoch() end, in_library = 1 where id = ?""", fav, fav, sid)
             registradas = registradas + 1
         return { "registered": registradas, "missing": faltan }
 
     get endpoint("/library"):
         List<Json> r = await sqlite.query("""
-            select t.id, t.title, t.artist, t.album, t.duration_ms, t.title_norm, t.artist_norm, u.favorite
-            from user_tracks u join tracks t on t.id = u.track_id
-            where u.user_id = ? order by u.added_at""", yo())
+            select id, title, artist, album, duration_ms, title_norm, artist_norm, favorite, rev, ext
+            from tracks where in_library = 1 order by added_at""")
         List<Json> out = []
         for int i in range(0, len(r)):
             out.add({ "id": r[i]["id"], "title": r[i]["title"], "artist": r[i]["artist"], "album": r[i]["album"],
                       "durationMs": r[i]["duration_ms"], "titleNorm": r[i]["title_norm"], "artistNorm": r[i]["artist_norm"],
-                      "favorite": int(r[i]["favorite"]) == 1 })
+                      "favorite": int(r[i]["favorite"]) == 1, "rev": r[i]["rev"], "ext": r[i]["ext"] })
         return out
 
-    # Historial de escucha (alimenta Inicio en todos mis equipos): por identidad, como la biblioteca.
+    put endpoint("/library/favorite", Json b):
+        string sid = id_de_referencia(s_of(b, "id", ""), s_of(b, "titleNorm", ""), s_of(b, "artistNorm", ""), i_of(b, "durationMs", 0))
+        if sid == "":
+            return status(404)
+        await sqlite.exec("update tracks set favorite = ? where id = ?", b["favorite"] == true ? 1 : 0, sid)
+        return status(204)
+
+    post endpoint("/library/remove", Json b):
+        string sid = id_de_referencia(s_of(b, "id", ""), s_of(b, "titleNorm", ""), s_of(b, "artistNorm", ""), i_of(b, "durationMs", 0))
+        if sid != "":
+            await sqlite.exec("update tracks set in_library = 0, favorite = 0 where id = ?", sid)
+        return status(204)
+
+    # ── historial de escucha ──
     # POST [{id, titleNorm, artistNorm, durationMs, playedAt, completed, msPlayed, context}] -> { stored }
     post endpoint("/plays", Json b):
         List<Json> items = b["items"] == null ? [] : b["items"]
@@ -1005,20 +805,19 @@ group("/api"):
             string ctx = s_of(items[i], "context", "")
             if len(ctx) > 200:
                 ctx = ""
-            await sqlite.exec("""insert into plays(user_id, track_id, played_at, completed, ms_played, context) values(?, ?, ?, ?, ?, ?)
-                on conflict(user_id, track_id, played_at) do update set ms_played = max(ms_played, excluded.ms_played), completed = max(completed, excluded.completed),
+            await sqlite.exec("""insert into plays(track_id, played_at, completed, ms_played, context) values(?, ?, ?, ?, ?)
+                on conflict(track_id, played_at) do update set ms_played = max(ms_played, excluded.ms_played), completed = max(completed, excluded.completed),
                     context = case when excluded.context != '' then excluded.context else context end""",
-                yo(), sid, i_of(items[i], "playedAt", 0), items[i]["completed"] == true ? 1 : 0, i_of(items[i], "msPlayed", 0), ctx)
+                sid, i_of(items[i], "playedAt", 0), items[i]["completed"] == true ? 1 : 0, i_of(items[i], "msPlayed", 0), ctx)
             guardadas = guardadas + 1
         return { "stored": guardadas }
 
-    # Mis escuchas posteriores a `since` (90 días como mucho), con lo necesario para casarlas en el cliente
     get endpoint("/plays", int since = 0):
         List<Json> r = await sqlite.query("""
             select t.id, t.title_norm, t.artist_norm, t.duration_ms, p.played_at, p.completed, p.ms_played, p.context
             from plays p join tracks t on t.id = p.track_id
-            where p.user_id = ? and p.played_at > max(?, unixepoch() - 7776000)
-            order by p.played_at limit 2000""", yo(), since)
+            where p.played_at > max(?, unixepoch() - 7776000)
+            order by p.played_at limit 2000""", since)
         List<Json> out = []
         for int i in range(0, len(r)):
             out.add({ "id": r[i]["id"], "titleNorm": r[i]["title_norm"], "artistNorm": r[i]["artist_norm"],
@@ -1026,59 +825,16 @@ group("/api"):
                       "msPlayed": r[i]["ms_played"], "context": r[i]["context"] })
         return out
 
-    # Favorita (o no) por identidad: la pista del cliente puede tener otro id que la del servidor
-    put endpoint("/library/favorite", Json b):
-        string sid = id_de_referencia(s_of(b, "id", ""), s_of(b, "titleNorm", ""), s_of(b, "artistNorm", ""), i_of(b, "durationMs", 0))
-        if sid == "":
-            return status(404)
-        await sqlite.exec("update user_tracks set favorite = ? where user_id = ? and track_id = ?", b["favorite"] == true ? 1 : 0, yo(), sid)
-        return status(204)
-
-    # Quitar de mi biblioteca (el audio compartido se queda: es de todos)
-    post endpoint("/library/remove", Json b):
-        string sid = id_de_referencia(s_of(b, "id", ""), s_of(b, "titleNorm", ""), s_of(b, "artistNorm", ""), i_of(b, "durationMs", 0))
-        if sid != "":
-            await sqlite.exec("delete from user_tracks where user_id = ? and track_id = ?", yo(), sid)
-        return status(204)
-
     # ── playlists ──
-    # invitaciones pendientes para mí
-    get endpoint("/invitations"):
-        List<Json> r = await sqlite.query("""
-            select p.id, p.name, u.username as owner, u.display_name as owner_name
-            from playlist_members m join playlists p on p.id = m.playlist_id join users u on u.id = p.owner_id
-            where m.user_id = ? and m.status = 'pending' order by p.updated_at desc""", yo())
-        List<Json> out = []
-        for int i in range(0, len(r)):
-            out.add({ "id": r[i]["id"], "name": r[i]["name"], "owner": r[i]["owner"], "ownerName": r[i]["owner_name"] })
-        return out
-
-    # acepto: entro en la playlist (ya cuenta como miembro)
-    post endpoint("/playlists/:id/accept", int id):
-        List<Json> r = await sqlite.query("select 1 from playlist_members where playlist_id = ? and user_id = ? and status = 'pending'", id, yo())
-        if len(r) == 0:
-            return status(404)
-        await sqlite.exec("update playlist_members set status = 'accepted' where playlist_id = ? and user_id = ?", id, yo())
-        await sqlite.exec("update playlists set updated_at = unixepoch() where id = ?", id)
-        return status(204)
-
-    # rechazo: borra la invitación (no es salir de una playlist que ya tenía)
-    delete endpoint("/playlists/:id/invitation", int id):
-        await sqlite.exec("delete from playlist_members where playlist_id = ? and user_id = ? and status = 'pending'", id, yo())
-        return status(204)
-
-    # ids de playlists mías (o compartidas conmigo) que se borraron
     get endpoint("/playlist-tombstones"):
-        List<Json> r = await sqlite.query("select playlist_id from playlist_tombstones where user_id = ?", yo())
+        List<Json> r = await sqlite.query("select playlist_id from playlist_tombstones")
         List<int> out = []
         for int i in range(0, len(r)):
             out.add(int(r[i]["playlist_id"]))
         return out
 
     get endpoint("/playlists"):
-        List<Json> r = await sqlite.query(sql_resumen() + """
-            where p.owner_id = ? or p.id in (select playlist_id from playlist_members where user_id = ? and status = 'accepted')
-            order by p.updated_at desc""", yo(), yo())
+        List<Json> r = await sqlite.query(sql_resumen() + " order by p.updated_at desc")
         List<Json> out = []
         for int i in range(0, len(r)):
             out.add(playlist_resumen(r[i]))
@@ -1088,202 +844,54 @@ group("/api"):
         string nombre = s_of(b, "name", "").trim()
         if nombre == "":
             return { "error": "invalid" }.status(400)
-        string vis = s_of(b, "visibility", "private") == "public" ? "public" : "private"
-        await sqlite.exec("insert into playlists(owner_id, name, description, visibility, collaborative) values(?, ?, ?, ?, ?)",
-            yo(), nombre, s_of(b, "description", ""), vis, b["collaborative"] == true ? 1 : 0)
+        await sqlite.exec("insert into playlists(name, description) values(?, ?)", nombre, s_of(b, "description", ""))
         int pid = await sqlite.last_id()
         if b["tracks"] != null:
-            escribir_pistas(pid, b["tracks"], yo())
-        apuntar(yo(), "playlist_create", nombre, vis)
+            escribir_pistas(pid, b["tracks"])
         return { "id": pid }.status(201)
 
     get endpoint("/playlists/:id", int id):
-        string nivel = acceso(id, yo())
-        if nivel == "":
-            return status(404)
         List<Json> r = await sqlite.query(sql_resumen() + " where p.id = ?", id)
+        if len(r) == 0:
+            return status(404)
         Json dto = playlist_resumen(r[0])
-        dto["access"] = nivel
         List<Json> ts = await sqlite.query("""
-            select pt.track_id, pt.title, pt.artist, pt.album, pt.duration_ms, pt.title_norm, pt.artist_norm,
-                   u.username as added_by
-            from playlist_tracks pt left join users u on u.id = pt.added_by
-            where pt.playlist_id = ? order by pt.position""", id)
+            select track_id, title, artist, album, duration_ms, title_norm, artist_norm
+            from playlist_tracks where playlist_id = ? order by position""", id)
         List<Json> tracks = []
         for int i in range(0, len(ts)):
-            # serverId: la pista del servidor que equivale a esta referencia (puede
-            # tener otro id si la subió otra persona), "" si no la tiene
+            # serverId: la pista del servidor que equivale a esta referencia, "" si no la tiene
             string sid = id_de_referencia(str(ts[i]["track_id"]), str(ts[i]["title_norm"]), str(ts[i]["artist_norm"]), int(ts[i]["duration_ms"]))
             tracks.add({ "id": ts[i]["track_id"], "title": ts[i]["title"], "artist": ts[i]["artist"],
                          "album": ts[i]["album"], "durationMs": ts[i]["duration_ms"],
                          "titleNorm": ts[i]["title_norm"], "artistNorm": ts[i]["artist_norm"],
-                         "addedBy": ts[i]["added_by"], "available": sid != "", "serverId": sid })
+                         "available": sid != "", "serverId": sid })
         dto["tracks"] = tracks
-        List<Json> ms = await sqlite.query("select u.username, u.display_name, m.status from playlist_members m join users u on u.id = m.user_id where m.playlist_id = ?", id)
-        List<Json> members = []
-        for int i in range(0, len(ms)):
-            members.add({ "username": ms[i]["username"], "displayName": ms[i]["display_name"], "status": ms[i]["status"] })
-        dto["members"] = members
         return dto
 
     put endpoint("/playlists/:id", int id, Json b):
-        string nivel = acceso(id, yo())
-        if nivel == "":
+        if len(await sqlite.query("select 1 from playlists where id = ?", id)) == 0:
             return status(404)
-        if nivel == "owner":
-            string vis = s_of(b, "visibility", "") == "public" ? "public" : "private"
-            await sqlite.exec("""
-                update playlists set name = coalesce(nullif(?, ''), name), description = ?, visibility = ?, collaborative = ?,
-                       updated_at = unixepoch() where id = ?""",
-                s_of(b, "name", "").trim(), s_of(b, "description", ""), vis, b["collaborative"] == true ? 1 : 0, id)
+        await sqlite.exec("update playlists set name = coalesce(nullif(?, ''), name), description = ?, updated_at = unixepoch() where id = ?",
+            s_of(b, "name", "").trim(), s_of(b, "description", ""), id)
         if b["tracks"] != null:
-            if not puede_editar_pistas(nivel):
-                return status(403)
-            escribir_pistas(id, b["tracks"], yo())
+            escribir_pistas(id, b["tracks"])
         return status(204)
 
-    # portada propia de la playlist: la sube su dueña, la ven quienes tienen acceso
     put endpoint("/playlists/:id/cover", int id, File cover):
-        if acceso(id, yo()) != "owner" or cover.size < 100:
+        if len(await sqlite.query("select 1 from playlists where id = ?", id)) == 0 or cover.size < 100:
             return status(404)
-        os.make_dir("data/pcovers")
-        os.remove_file("./data/pcovers/" + str(id) + ".jpg")   # save() no sobrescribe (ver /me/avatar)
+        os.remove_file("./data/pcovers/" + str(id) + ".jpg")   # save() no sobrescribe
         cover.save("./data/pcovers", str(id) + ".jpg")
         return status(204)
 
     get endpoint("/playlists/:id/cover", int id):
-        if acceso(id, yo()) == "" or not os.is_file("./data/pcovers/" + str(id) + ".jpg"):
+        if not os.is_file("./data/pcovers/" + str(id) + ".jpg"):
             return status(404)
         return send_file("./data/pcovers/" + str(id) + ".jpg")
 
     delete endpoint("/playlists/:id", int id):
-        if acceso(id, yo()) != "owner":
-            return status(404)
-        await sqlite.exec("insert or ignore into playlist_tombstones(user_id, playlist_id) select owner_id, id from playlists where id = ?", id)
-        await sqlite.exec("insert or ignore into playlist_tombstones(user_id, playlist_id) select user_id, playlist_id from playlist_members where playlist_id = ?", id)
-        List<Json> pn = await sqlite.query("select name from playlists where id = ?", id)
+        await sqlite.exec("insert or ignore into playlist_tombstones(playlist_id) select id from playlists where id = ?", id)
         await sqlite.exec("delete from playlists where id = ?", id)
-        apuntar(yo(), "playlist_delete", len(pn) > 0 ? str(pn[0]["name"]) : str(id), "")
+        os.remove_file("./data/pcovers/" + str(id) + ".jpg")
         return status(204)
-
-    # añadir pistas sin reescribir la lista (varios miembros a la vez)
-    post endpoint("/playlists/:id/tracks", int id, Json b):
-        if not puede_editar_pistas(acceso(id, yo())):
-            return status(403)
-        List<Json> nuevas = b["tracks"] == null ? [] : b["tracks"]
-        for int i in range(0, len(nuevas)):
-            insertar_pista(id, nuevas[i], yo())
-        await sqlite.exec("update playlists set updated_at = unixepoch() where id = ?", id)
-        return status(204)
-
-    delete endpoint("/playlists/:id/tracks/:tid", int id, string tid):
-        if not puede_editar_pistas(acceso(id, yo())):
-            return status(403)
-        await sqlite.exec("delete from playlist_tracks where playlist_id = ? and track_id = ?", id, tid)
-        await sqlite.exec("update playlists set updated_at = unixepoch() where id = ?", id)
-        return status(204)
-
-    post endpoint("/playlists/:id/members", int id, Json b):
-        if acceso(id, yo()) != "owner":
-            return status(404)
-        List<Json> u = await sqlite.query("select id from users where username = ?", s_of(b, "username", ""))
-        if len(u) == 0:
-            return { "error": "user_not_found" }.status(404)
-        # invitar a la propia dueña no tiene sentido; y un tope razonable de invitados
-        List<Json> dueno = await sqlite.query("select 1 from playlists where id = ? and owner_id = ?", id, int(u[0]["id"]))
-        if len(dueno) > 0:
-            return { "error": "invalid" }.status(400)
-        List<Json> n = await sqlite.query("select count(*) as n from playlist_members where playlist_id = ?", id)
-        if int(n[0]["n"]) >= 30:
-            return { "error": "too_many" }.status(400)
-        # una invitación queda pendiente hasta que la persona la acepta
-        await sqlite.exec("insert or ignore into playlist_members(playlist_id, user_id, status) values(?, ?, 'pending')", id, int(u[0]["id"]))
-        await sqlite.exec("update playlists set updated_at = unixepoch() where id = ?", id)
-        return status(204)
-
-    delete endpoint("/playlists/:id/members/:name", int id, string name):
-        string nivel = acceso(id, yo())
-        List<Json> me = await sqlite.query("select username from users where id = ?", yo())
-        # el dueño echa a cualquiera; un miembro solo puede salirse
-        if nivel != "owner" and not (nivel == "member" and str(me[0]["username"]).lower() == name.lower()):
-            return status(403)
-        await sqlite.exec("delete from playlist_members where playlist_id = ? and user_id = (select id from users where username = ?)", id, name)
-        return status(204)
-
-    # ── administración (Ajustes › Servidor; solo admins) ──
-    group("/admin"):
-        require es_admin(yo()) else status(403)
-
-        get endpoint("/settings"):
-            return { "invites": ajuste_srv("invites", "everyone") }
-
-        # invites: "everyone" o "admins". Al cerrarlo a admins, los códigos sin usar de quien ya no
-        # puede invitar dejan de valer (si no, seguirían abriendo la puerta).
-        put endpoint("/settings", Json b):
-            string inv = s_of(b, "invites", "")
-            if inv != "everyone" and inv != "admins":
-                return { "error": "invalid" }.status(400)
-            await sqlite.exec("insert into server_settings(key, value) values('invites', ?) on conflict(key) do update set value = excluded.value", inv)
-            if inv == "admins":
-                await sqlite.exec("delete from invites where used_by is null and created_by in (select id from users where is_admin = 0)")
-            apuntar(yo(), "settings", "invites", inv)
-            return { "invites": inv }
-
-        get endpoint("/users"):
-            List<Json> r = await sqlite.query("select username, display_name, is_admin, banned_at, created_at from users order by created_at")
-            List<Json> out = []
-            for int i in range(0, len(r)):
-                out.add({ "username": r[i]["username"], "displayName": r[i]["display_name"], "isAdmin": jint(r[i]["is_admin"], 0) == 1,
-                          "bannedAt": r[i]["banned_at"], "createdAt": r[i]["created_at"] })
-            return out
-
-        # { admin: bool } nombra o quita admin; { banned: bool } banea o levanta el ban. Siempre queda
-        # al menos un admin activo, y nadie se banea a sí mismo. Banear quita también el admin.
-        put endpoint("/users/:name", string name, Json b):
-            List<Json> r = await sqlite.query("select id, username, is_admin, banned_at from users where username = ?", name)
-            if len(r) == 0:
-                return status(404)
-            int uid = int(r[0]["id"])
-            string nombre = str(r[0]["username"])
-            if b["banned"] == true and uid == yo():
-                return { "error": "self" }.status(400)
-            bool quita_admin = (b["admin"] != null and b["admin"] != true) or b["banned"] == true
-            if quita_admin and jint(r[0]["is_admin"], 0) == 1:
-                List<Json> n = await sqlite.query("select count(*) as n from users where is_admin = 1 and banned_at is null and id != ?", uid)
-                if int(n[0]["n"]) == 0:
-                    return { "error": "last_admin" }.status(409)
-            if b["banned"] == true:
-                await sqlite.exec("update users set banned_at = unixepoch(), is_admin = 0 where id = ? and banned_at is null", uid)
-                await sqlite.exec("delete from invites where created_by = ? and used_by is null", uid)
-                await sqlite.exec("delete from presence where user_id = ?", uid)
-                state.remove("viva:" + str(uid))
-                apuntar(yo(), "ban", nombre, s_of(b, "reason", ""))
-            elif b["banned"] != null and r[0]["banned_at"] != null:
-                await sqlite.exec("update users set banned_at = null where id = ?", uid)
-                apuntar(yo(), "unban", nombre, "")
-            if b["admin"] != null and b["banned"] != true:
-                bool admin = b["admin"] == true
-                if admin != (jint(r[0]["is_admin"], 0) == 1):
-                    await sqlite.exec("update users set is_admin = ? where id = ? and banned_at is null", admin ? 1 : 0, uid)
-                    apuntar(yo(), admin ? "admin_grant" : "admin_revoke", nombre, "")
-            return status(204)
-
-        # códigos sin usar de todo el servidor (con quién los creó), para revocarlos
-        get endpoint("/invites"):
-            return await sqlite.query("""select i.code, i.created_at as createdAt, coalesce(u.username, '') as createdBy
-                from invites i left join users u on u.id = i.created_by where i.used_by is null order by i.created_at desc""")
-
-        delete endpoint("/invites/:code", string code):
-            await sqlite.exec("delete from invites where code = ? and used_by is null", code)
-            apuntar(yo(), "invite_revoke", "", code.slice(0, 4) + "…")
-            return status(204)
-
-        # Historial, lo más nuevo primero. from/to: segundos unix (0 = sin límite); user: quien lo hizo
-        # o sobre quién; action: una acción exacta; before: id de la última fila vista (paginar).
-        get endpoint("/log", int from = 0, int to = 0, string user = "", string action = "", int before = 0, int limit = 100):
-            int n = limit < 1 or limit > 500 ? 100 : limit
-            return await sqlite.query("""select id, at, actor, action, target, detail from audit_log
-                where (? = 0 or at >= ?) and (? = 0 or at < ?)
-                  and (? = '' or actor = ? collate nocase or target = ? collate nocase)
-                  and (? = '' or action = ?) and (? = 0 or id < ?)
-                order by id desc limit ?""", from, from, to, to, user, user, user, action, action, before, before, n)

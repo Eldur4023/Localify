@@ -58,16 +58,16 @@ fn string yt_visitor(string vid):
 # El mejor audio que da el cliente `c` de yt_clientes(); null si no hay.
 fn Json? yt_audio_directo(string vid, int c):
     Json cl = yt_clientes()[c]
-    Json ctx = cl["client"]
+    Json cli = cl["client"]
     Dict<string, string> cab = { "User-Agent": jstr(cl["ua"], "") }
     if jget(cl, "vd") == true:
         string vd = yt_visitor(vid)
         if vd != "":
-            ctx["visitorData"] = vd
+            cli["visitorData"] = vd
             cab["X-Goog-Visitor-Id"] = vd
             cab["X-YouTube-Client-Name"] = jstr(cl["hn"], "")
             cab["X-YouTube-Client-Version"] = jstr(cl["hv"], "")
-    Dict cuerpo = { "context": { "client": ctx }, "videoId": vid,
+    Dict cuerpo = { "context": { "client": cli }, "videoId": vid,
                     "contentCheckOk": true, "racyCheckOk": true }
     Json? r = null
     try:

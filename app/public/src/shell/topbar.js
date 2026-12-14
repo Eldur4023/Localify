@@ -57,7 +57,7 @@ export function mountTopBar(contenedor, router) {
 		adelante.disabled = !router.puedeIrAdelante();
 		const r = router.actual();
 		// Detalle = cualquier cosa que no sea una de las cuatro pestañas de primer nivel
-		const detalle = !["home", "search", "library", "social", "settings", "liked"].includes(r.nombre) || (r.nombre === "social" && r.params.length > 0);
+		const detalle = !["home", "search", "library", "profile", "settings", "liked"].includes(r.nombre);
 		contenedor.classList.toggle("topbar--detalle", detalle);
 	}
 	etiquetas();

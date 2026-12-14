@@ -40,6 +40,10 @@ every "200ms":
 every "1s":
     tick_descargas()
 
+# Bibliotecas antiguas (audio/<xx>/<id>.<ext>) → una carpeta por canción, poco a poco (carpetas.lux).
+every "1s":
+    carpetas_migrar_tick()
+
 # Lo que baja del servidor común (hasta 120 s de timeout) en su propio bloque: no frena el tick.
 every "1s":
     srv_descargas_tick()
@@ -70,17 +74,13 @@ every "6s":
 every "1s":
     ytdlp_mantener()
 
-# Reproducción sincronizada entre equipos (sync.lux): envía lo pendiente y pregunta cada segundo.
+# Una reproducción para todos mis equipos (sync.lux): envía lo pendiente cada 500 ms.
 every "500ms":
     sync_tick()
 
-# ...y la escucha del otro equipo (petición larga) en su propio bloque.
+# ...y escucha a los demás equipos (petición larga) en su propio bloque.
 every "1s":
     sync_escuchar_tick()
-
-# Actividad de los demás en Social, en vivo (petición larga; serverify.lux)
-every "1s":
-    social_tick()
 
 # Importaciones de discografía que se pidieron al abrir una ficha en el móvil:
 # una por tick, en su propio bloque para que una importación lenta no retrase
@@ -133,8 +133,7 @@ fn Json construir_snapshot_de(EstadoCola e):
         "playlistChangeKind": s_pl_kind,
         "settingsStamp": s_aj,
         "statsStamp": state.get("stamp_stats", ""),
-        "socialStamp": state.get("stamp_social", ""),
-        "deepLinkStamp": state.get("deeplink_seq", 0),
+        "playbackDevice": sync_donde(),
         "syncSeek": state.get("sync_seek", ""),
         "downloads": descargas_activas(),
         "remoteReady": ready,

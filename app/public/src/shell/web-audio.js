@@ -21,7 +21,8 @@
  */
 
 import { alRecibir, emitirLocal } from "../ipc/events.js";
-import { player, social } from "../ipc/client.js";
+import { player, server } from "../ipc/client.js";
+import { dispositivoDeReproduccion } from "../ipc/transport.js";
 
 /** Arranca el shim si hace falta. Lo llama main.js tras montar la UI. */
 export async function arrancarAudioWeb() {
@@ -37,6 +38,9 @@ export async function arrancarAudioWeb() {
 	audio.preload = "auto";
 	let quererSonar = false;
 	let pistaActual = "";
+	// suena en otro equipo (Serverify): este <audio> calla; la cola y los controles siguen aquí
+	let remoto = dispositivoDeReproduccion()?.here === false;
+	const debeSonar = () => quererSonar && !remoto;
 
 	// Fuente de una pista: URL del servidor si se escucha por streaming, o el fichero local.
 	const cargarPista = async (id) => {
@@ -163,19 +167,25 @@ export async function arrancarAudioWeb() {
 		}
 	};
 
-	void social.status().then((s) => { if (s.sync) sostenerProceso(true); }).catch(() => {});
+	void server.status().then((s) => { if (s.paired) sostenerProceso(true); }).catch(() => {});
 	alRecibir((ev) => {
 		switch (ev.type) {
 			case "trackChanged": {
 				if (!ev.trackId) break;
 				pistaActual = ev.trackId;
 				void ponerMetadata(ev.trackId, ev.estado?.track);
-				void cargarPista(ev.trackId).then(() => { if (quererSonar) void audio.play().catch(() => {}); });
+				void cargarPista(ev.trackId).then(() => { if (debeSonar()) void audio.play().catch(() => {}); });
+				break;
+			}
+			case "playbackDeviceChanged": {
+				remoto = ev.device?.here === false;
+				if (remoto) audio.pause();
+				else if (quererSonar) void audio.play().catch(() => {});
 				break;
 			}
 			case "playStatusChanged": {
 				quererSonar = ev.status === "playing";
-				if (quererSonar) {
+				if (debeSonar()) {
 					void audio.play().catch(() => {});
 					sostenerProceso(true);
 					if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
@@ -190,7 +200,7 @@ export async function arrancarAudioWeb() {
 				// la pista sonando llegó después de fijar el src (404 → el <audio> queda muerto): se
 				// recarga; la posición la corrige la sincronización (deriva) si está activa
 				if (ev.trackId !== pistaActual) break;
-				void cargarPista(pistaActual).then(() => { if (quererSonar) void audio.play().catch(() => {}); });
+				void cargarPista(pistaActual).then(() => { if (debeSonar()) void audio.play().catch(() => {}); });
 				break;
 			}
 			case "remoteSeek": {

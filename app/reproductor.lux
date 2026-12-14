@@ -29,7 +29,7 @@ fn Json estado_dto_de(EstadoCola e):
     int pos = posicion_viva(e)
     if duracion > 0 and pos > duracion:
         pos = duracion
-    Json? ctx = parse_json(e.context)
+    Json? cx = parse_json(e.context)
     return {
         "track": pista,
         "status": e.status,
@@ -39,7 +39,7 @@ fn Json estado_dto_de(EstadoCola e):
         "volume": e.volume,
         "repeat": e.repeat_mode,
         "shuffle": e.shuffle,
-        "context": ctx,
+        "context": cx,
         "revision": e.revision,
         "cue": e.cue
     }
@@ -91,7 +91,8 @@ fn Json posicion_dto():
 # cuando la orden viene de fuera (MPRIS, bandeja) y nadie trae la cifra.
 
 fn void escucha_progreso(string track_id, int ms, string contexto):
-    if track_id == "" or ms < 5000:
+    # la escucha la apunta el equipo que suena, no los que solo la siguen (si no, contaría doble)
+    if track_id == "" or ms < 5000 or sync_remoto():
         return
     List<Json> f = await sqlite.query("select duration_ms from tracks where id = ?", track_id)
     int dur = len(f) > 0 ? jint(f[0]["duration_ms"], 0) : 0
@@ -155,8 +156,8 @@ fn Json reproductor_orden(string orden, Json args):
         if track_id == "":
             return error_api("INVALID", "error.invalid").status(400)
         garantizar_biblioteca()
-        Json ctx = contexto_desde_args(args, track_id)
-        set_contexto(str(ctx), pistas_de_contexto_dto(ctx, track_id), track_id)
+        Json cx = contexto_desde_args(args, track_id)
+        set_contexto(str(cx), pistas_de_contexto_dto(cx, track_id), track_id)
         mutar_estado("set_track", track_id, "", 0)
         # Arranque ya colocado (lo usa la reproducción sincronizada, sync.lux): sin pasar por
         # la posición 0 ni por un instante sonando si el otro equipo estaba en pausa.

@@ -80,8 +80,10 @@ function diferir(antes, ahora) {
 	if (ahora.playlistStamp !== antes.playlistStamp) emitir("playlistChanged", { kind: ahora.playlistChangeKind ?? "" });
 	if (ahora.settingsStamp !== antes.settingsStamp) emitir("settingsChanged", {});
 	if (ahora.statsStamp !== antes.statsStamp) emitir("statsChanged", {});
-	if (ahora.socialStamp !== antes.socialStamp) emitir("socialChanged", {});
-	if (ahora.deepLinkStamp !== antes.deepLinkStamp) emitir("deepLink", {});
+	// dónde suena (Serverify): este equipo u otro, que se controla desde aquí
+	if (JSON.stringify(ahora.playbackDevice ?? null) !== JSON.stringify(antes.playbackDevice ?? null)) {
+		emitir("playbackDeviceChanged", { device: ahora.playbackDevice ?? null });
+	}
 	// salto pedido por otro equipo (reproducción sincronizada): el `<audio>` del móvil no tiene motor
 	if (ahora.syncSeek && ahora.syncSeek !== antes.syncSeek) {
 		emitir("remoteSeek", { positionMs: Number(ahora.syncSeek.split(":")[1]) || 0 });
@@ -93,6 +95,11 @@ function diferir(antes, ahora) {
 }
 
 const moduleState = new Map();
+
+/** Dónde suena ahora (Serverify): `{ deviceId, name, here }`, o null sin servidor. */
+export function dispositivoDeReproduccion() {
+	return moduleState.get("prev")?.playbackDevice ?? null;
+}
 
 function aplicarFoto(snap) {
 	// La posición es la del motor nativo, que viaja en cada foto mientras suena.

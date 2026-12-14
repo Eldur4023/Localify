@@ -9,7 +9,7 @@ const PESTAÑAS = [
 	["home", "nav.home", "home"],
 	["search", "nav.search", "search"],
 	["library", "nav.library", "library"],
-	["social", "nav.social", "users"]
+	["profile", "nav.profile", "user"]
 ];
 export function mountTabs(armazon, router) {
 	const nav = nodo("nav", "tabs");

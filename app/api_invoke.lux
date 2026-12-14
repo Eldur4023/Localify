@@ -137,10 +137,10 @@ fn Json artist_row_dto(Json a):
 
 # QueueSnapshotDto: revision, current {entryId, track}, userQueue,
 # contextQueue (ventana), context, contextLabelKey.
-fn string etiqueta_contexto(Json? ctx):
-    if ctx == null:
+fn string etiqueta_contexto(Json? cx):
+    if cx == null:
         return null
-    string kind = jstr(ctx["kind"], "single")
+    string kind = jstr(cx["kind"], "single")
     if kind == "album":
         return "context.album"
     if kind == "playlist":
@@ -188,14 +188,14 @@ fn Json cola_dto():
     Json current = null
     if actual != null:
         current = { "entryId": "current", "track": actual, "addedAt": ahora() }
-    Json? ctx = parse_json(e.context)
+    Json? cx = parse_json(e.context)
     return {
         "revision": e.revision,
         "current": current,
         "userQueue": user,
         "contextQueue": contexto,
-        "context": ctx,
-        "contextLabelKey": etiqueta_contexto(ctx)
+        "context": cx,
+        "contextLabelKey": etiqueta_contexto(cx)
     }
 
 # ─── Utilidades del despachador ──────────────────────────────────────────────
@@ -218,23 +218,23 @@ fn List<string> arg_ids(Json args, string clave):
 
 # Contexto de reproducción: PlaybackContextDto con tag "kind".
 fn Json contexto_desde_args(Json args, string track_id):
-    Json ctx = jget(args, "context")
-    if ctx == null:
+    Json cx = jget(args, "context")
+    if cx == null:
         return { "kind": "single" }
-    string kind = jstr(ctx["kind"], "single")
+    string kind = jstr(cx["kind"], "single")
     if kind == "album" or kind == "playlist" or kind == "artist":
-        return { "kind": kind, "id": jstr(ctx["id"], "") }
+        return { "kind": kind, "id": jstr(cx["id"], "") }
     if kind == "search":
-        return { "kind": "search", "query": jstr(ctx["query"], ""), "trackIds": ctx["trackIds"] }
+        return { "kind": "search", "query": jstr(cx["query"], ""), "trackIds": cx["trackIds"] }
     if kind == "recommendation":
-        return { "kind": "recommendation", "seedTrackId": jstr(ctx["seedTrackId"], ""), "trackIds": ctx["trackIds"] }
+        return { "kind": "recommendation", "seedTrackId": jstr(cx["seedTrackId"], ""), "trackIds": cx["trackIds"] }
     return { "kind": kind }
 
 # El contexto que llega del frontend es el DTO; lo traduzco a mi almacenamiento
 # interno ({kind, id}) reconstruyendo la lista de pistas del contexto.
-fn List<string> pistas_de_contexto_dto(Json ctx, string track_id):
-    string kind = jstr(ctx["kind"], "single")
-    string id = jstr(ctx["id"], "")
+fn List<string> pistas_de_contexto_dto(Json cx, string track_id):
+    string kind = jstr(cx["kind"], "single")
+    string id = jstr(cx["id"], "")
     if kind == "album":
         List<Json> f = await sqlite.query("select t.id as id from tracks t where t.album_id = ? order by t.disc_number, t.track_number, t.id", id)
         return ids_de_filas(f)
@@ -255,7 +255,7 @@ fn List<string> pistas_de_contexto_dto(Json ctx, string track_id):
         List<Json> f = await sqlite.query("select id from tracks order by added_at desc, id desc")
         return ids_de_filas(f)
     if kind == "search" or kind == "recommendation":
-        return arg_ids(ctx, "trackIds")
+        return arg_ids(cx, "trackIds")
     return []
 
 # Marca de cambio de biblioteca/playlists/ajustes para el bombeo de eventos.
@@ -300,9 +300,9 @@ fn Json despachar_base(string cmd, Json args):
     if cmd.starts_with("player_"):
         return reproductor_orden(cmd.slice(7), args)
 
-    # ── servidor común opcional (Serverify) ──
-    if cmd.starts_with("server_") or cmd.starts_with("social_"):
-        return await cmd_social(cmd, args)
+    # ── servidor personal opcional (Serverify) ──
+    if cmd.starts_with("server_"):
+        return await cmd_servidor(cmd, args)
 
     # ── actualizaciones (release nueva en GitHub) ──
     if cmd.starts_with("update_"):
@@ -356,15 +356,16 @@ fn Json despachar_base(string cmd, Json args):
         return "rescan-" + str(ahora())
     if cmd == "library_delete_download":
         string tid = arg_str(args, "trackId", "")
-        List<Json> f = await sqlite.query("select rel_path from audio_files where track_id = ?", tid)
-        if len(f) > 0:
-            os.remove_file(ruta_audio_abs(jstr(f[0]["rel_path"], "")))
+        borrar_audio_pista(tid)
         await sqlite.exec("delete from audio_files where track_id = ?", tid)
         await sqlite.exec("delete from download_jobs where track_id = ?", tid)
         tocar_biblioteca()
         return null
     if cmd == "library_wipe_downloads":
         List<Json> n = await sqlite.query("select count(*) as n from audio_files")
+        List<Json> todas = await sqlite.query("select track_id from audio_files")
+        for int i in range(0, len(todas)):
+            borrar_audio_pista(jstr(todas[i]["track_id"], ""))
         await sqlite.exec("delete from audio_files")
         await sqlite.exec("delete from download_jobs")
         await sqlite.exec("delete from play_history")
@@ -397,9 +398,7 @@ fn Json despachar_base(string cmd, Json args):
         return await cmd_artist_detail(arg_str(args, "artistId", ""))
     if cmd == "library_delete_track":
         string tid = arg_str(args, "trackId", "")
-        List<Json> f = await sqlite.query("select rel_path from audio_files where track_id = ?", tid)
-        if len(f) > 0:
-            os.remove_file(ruta_audio_abs(jstr(f[0]["rel_path"], "")))
+        borrar_audio_pista(tid)
         srv_baja(tid)
         await sqlite.exec("delete from tracks where id = ?", tid)
         tocar_biblioteca()
@@ -542,7 +541,6 @@ fn Json despachar_base(string cmd, Json args):
         bool mover = jint(jget(args, "moveExisting"), 0) == 1
         if ruta != "":
             string raiz_vieja = biblioteca_raiz()
-            os.make_dir(os.path_join(ruta, "audio"))
             os.make_dir(os.path_join(ruta, "covers"))
             os.make_dir(os.path_join(ruta, ".tmp"))
             if mover and raiz_vieja != "" and raiz_vieja != ruta:

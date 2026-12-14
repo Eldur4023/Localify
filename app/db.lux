@@ -285,6 +285,10 @@ fn void db_init():
     # año. NULL = sin mirar todavía; '' = mirado y sin géneros (musicbrainz.lux, mb_generos_tick).
     if len(await sqlite.query("select 1 from pragma_table_info('artists') where name = 'genres'")) == 0:
         await sqlite.exec("alter table artists add column genres text")
+    # Versión del audio en el servidor (sube cuando se sustituye con el editor de curado): si la del
+    # servidor es mayor, la copia de este equipo es vieja y se vuelve a bajar (traer_nube).
+    if len(await sqlite.query("select 1 from pragma_table_info('audio_files') where name = 'srv_rev'")) == 0:
+        await sqlite.exec("alter table audio_files add column srv_rev integer not null default 0")
     # Al abrir la app no se sigue sonando: se restaura EN PAUSA en la última
     # posición conocida, como el original.
     await sqlite.exec("update player_state set status = 'paused' where id = 1 and status = 'playing'")
@@ -320,7 +324,7 @@ fn void ajuste_poner(string clave, string valor):
     if not clave.starts_with("srvp"):
         state.set("aj:" + clave, "v" + valor)
 
-# Raíz de la biblioteca en disco (audio/, covers/, .tmp/).
+# Raíz de la biblioteca en disco: una carpeta por canción (carpetas.lux), covers/ (caché) y .tmp/.
 fn string biblioteca_raiz():
     string r = ajuste("library_path", "")
     if r != "":
@@ -334,14 +338,13 @@ fn string biblioteca_raiz():
 
 fn void garantizar_biblioteca():
     string raiz = biblioteca_raiz()
-    os.make_dir(os.path_join(raiz, "audio"))
     os.make_dir(os.path_join(raiz, "covers"))
     os.make_dir(os.path_join(raiz, ".tmp"))
 
 fn string ruta_audio_abs(string rel):
     return os.path_join(biblioteca_raiz(), rel)
 
-# Mueve lo ya descargado (audio/ + covers/) de una raíz de biblioteca a otra.
+# Mueve lo ya descargado (las carpetas de las canciones + covers/) de una raíz de biblioteca a otra.
 # Síncrono a propósito: no hay job en segundo plano que reporte progreso
 # real, así que la petición que llama a esto simplemente tarda lo que tarde.
 # Los ficheros que fallan al moverse se quedan en la raíz vieja sin más
@@ -354,10 +357,17 @@ fn void mover_biblioteca(string raiz_vieja, string raiz_nueva):
         string rel = jstr(filas[i]["rel_path"], "")
         if rel == "":
             continue
+        # formato de carpetas: la carpeta entera (audio, meta.json y portadas); el antiguo, el fichero
+        if not rel.starts_with("audio/"):
+            rel = os.path_dirname(rel)
         string origen = os.path_join(raiz_vieja, rel)
         string destino = os.path_join(raiz_nueva, rel)
-        if os.is_file(origen) and not os.is_file(destino):
-            await os.move(origen, destino)
+        if os.path_exists(origen) and not os.path_exists(destino):
+            try:
+                os.make_dir(os.path_dirname(destino))
+                await os.move(origen, destino)
+            catch e:
+                log.warn("biblioteca: no se pudo mover " + rel + ": " + str(e))
     string covers_vieja = os.path_join(raiz_vieja, "covers")
     List<string>? nombres = os.list_dir(covers_vieja)
     if nombres != null:

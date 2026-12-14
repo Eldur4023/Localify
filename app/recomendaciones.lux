@@ -78,6 +78,7 @@ fn Dict<string, int> claves_escuchadas():
 # `usadas`. Una sola consulta para todo el lote.
 fn List<Json> filtrar_nuevas(List<string> ids, Dict<string, int> escuchadas, Dict<string, int> usadas, int tope):
     List<Json> out = []
+    Dict<string, int> vistas = {}   # `usadas` es del que llama: la marca él con lo devuelto
     Dict<string, Json> filas = track_rows_por_ids(ids)
     for int i in range(0, len(ids)):
         if len(out) >= tope:
@@ -86,9 +87,9 @@ fn List<Json> filtrar_nuevas(List<string> ids, Dict<string, int> escuchadas, Dic
         if fila == null or jint(fila["durationMs"], 0) <= 0 or es_version(fila):
             continue
         string clave = clave_cancion(fila)
-        if escuchadas.has(clave) or usadas.has(clave):
+        if escuchadas.has(clave) or usadas.has(clave) or vistas.has(clave):
             continue
-        usadas[clave] = 1
+        vistas[clave] = 1
         out.add(fila)
     return out
 
@@ -265,8 +266,14 @@ fn List<Json> cmd_home():
     Dict<string, int> usadas = {}
 
     # 1. Lo que no conoces.
-    empujar(secciones, "home.from_catalog", "tracks", filtrar_nuevas(tanda_catalogo(), escuchadas, usadas, por_seccion()))
-    empujar(secciones, "home.discover", "tracks", filtrar_nuevas(descubrir_ids(), escuchadas, usadas, por_seccion()))
+    List<Json> catalogo = filtrar_nuevas(tanda_catalogo(), escuchadas, usadas, por_seccion())
+    for int j in range(0, len(catalogo)):
+        usadas[clave_cancion(catalogo[j])] = 1
+    empujar(secciones, "home.from_catalog", "tracks", catalogo)
+    List<Json> descubrir = filtrar_nuevas(descubrir_ids(), escuchadas, usadas, por_seccion())
+    for int j in range(0, len(descubrir)):
+        usadas[clave_cancion(descubrir[j])] = 1
+    empujar(secciones, "home.discover", "tracks", descubrir)
     empujar(secciones, "home.because_you_listened", "tracks", filtrar_nuevas(porque_escuchaste_ids(), escuchadas, usadas, por_seccion()))
     empujar(secciones, "home.rediscover", "tracks", sin_repetir(redescubrir()))
 

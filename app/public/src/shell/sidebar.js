@@ -40,9 +40,9 @@ export function mountSidebar(contenedor, router) {
 			icono: "library"
 		},
 		{
-			ruta: "social",
-			clave: "nav.social",
-			icono: "users"
+			ruta: "profile",
+			clave: "nav.profile",
+			icono: "user"
 		},
 		// Solo en el cajón del móvil (CSS): allí la barra superior no tiene Ajustes.
 		{

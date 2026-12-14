@@ -78,7 +78,7 @@ if(ANDROID)
         VERBATIM)
 
     file(GLOB_RECURSE _app_files CONFIGURE_DEPENDS ${LUX_APP_DIR}/*)
-    list(FILTER _app_files EXCLUDE REGEX "${LUX_APP_DIR}/data/.*")
+    list(FILTER _app_files EXCLUDE REGEX "${LUX_APP_DIR}/(data|\\.lux-native)/.*")
     set(_generated ${CMAKE_CURRENT_BINARY_DIR}/generated/luxapp_resources.cpp)
     add_custom_command(
         OUTPUT  ${_generated}
@@ -90,7 +90,28 @@ if(ANDROID)
     target_compile_options(lux_script PRIVATE -Os)
     target_compile_options(lux PRIVATE -O2)
 
-    add_library(luxapp SHARED src/boot.cpp src/android.cpp ${_generated})
+    # The app's --native code, ahead of time: a HOST `lux` (the desktop build's, -DLUX_HOST_LUX=<path>) writes the
+    # generated C++ (LUX_NATIVE_EMIT, native_build.cpp) and it is compiled into the library, where boot.cpp finds
+    # it through `lux_native_manifest`. No compiler on the phone; routes and ticks run as machine code instead of
+    # on the bytecode VM. Without LUX_HOST_LUX the app runs on bytecode, as before.
+    set(LUX_HOST_LUX "" CACHE FILEPATH "Host lux binary (desktop build of vendor/lux) to generate the app's native code")
+    set(_native_src "")
+    if(LUX_HOST_LUX)
+        set(_native_src ${CMAKE_CURRENT_BINARY_DIR}/generated/luxapp_native.cpp)
+        add_custom_command(
+            OUTPUT  ${_native_src}
+            COMMAND ${CMAKE_COMMAND} -E rm -f ${_native_src}
+            COMMAND ${CMAKE_COMMAND} -E touch ${_native_src}   # nothing representable: an empty file, bytecode at run time
+            COMMAND ${CMAKE_COMMAND} -E env LUX_NATIVE_EMIT=${_native_src} ${LUX_HOST_LUX} --native --check .
+            WORKING_DIRECTORY ${LUX_APP_DIR}
+            DEPENDS ${_app_files} ${LUX_HOST_LUX}
+            COMMENT "luxapp: generating the app's native code"
+            VERBATIM)
+        # -O2, not the -Os of the rest: this is the app's hot code
+        set_source_files_properties(${_native_src} PROPERTIES COMPILE_OPTIONS "-std=gnu++23;-O2;-fno-semantic-interposition;-fvisibility=default")   # dlsym needs its symbols
+    endif()
+
+    add_library(luxapp SHARED src/boot.cpp src/android.cpp ${_generated} ${_native_src})
     target_compile_options(luxapp PRIVATE -Os)
     # Only Java_* and JNI_OnLoad are exported (android/jni.map); the rest is local.
     # --pack-dyn-relocs=android (APS2) is safe on minSdk 28; relr needs API 30.
@@ -219,7 +240,7 @@ function(add_lux_desktop_app name)
     # ./data/ is the app's own RUNTIME state (SQLite database, WAL files):
     # never embedded into the binary -- extracting a stale build-time copy
     # over it at boot would destroy the user's library.
-    list(FILTER _app_files EXCLUDE REGEX "${APP_DIR}/data/.*")
+    list(FILTER _app_files EXCLUDE REGEX "${APP_DIR}/(data|\\.lux-native)/.*")
     # The file LIST as a dependency too: deleting a file from DIR leaves every
     # remaining dependency older than the generated .cpp, so without this the
     # deleted file stayed embedded (and running) in the binary. file(CONFIGURE)

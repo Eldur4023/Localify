@@ -1,4 +1,4 @@
-# serverify.lux — Cliente del servidor común opcional (ver server/server.lux).
+# serverify.lux — Cliente del servidor personal opcional (ver server/server.lux).
 #
 # Localify sigue siendo local y offline al 100%: todo lo de aquí es un
 # atajo OPCIONAL. Si no hay servidor configurado, si no hay sesión o si no
@@ -6,8 +6,8 @@
 # Music + yt-dlp) sigue exactamente igual. Las descargas las hace siempre este
 # cliente: del servidor si ya tiene la canción, de yt-dlp si no.
 #
-# Ajustes (tabla settings): server_host, server_port, server_token,
-# server_user, server_upload ("1" = aportar al servidor lo que descargo).
+# Ajustes (tabla settings): server_host, server_port, server_token (el de este equipo, que da
+# POST /pair con el código del servidor), server_upload ("1" = subir al servidor lo que descargo).
 
 # ─── Conexión ────────────────────────────────────────────────────────────────
 
@@ -31,7 +31,7 @@ fn Dict<string, string> srv_cab():
     return { "Authorization": "Bearer " + ajuste("server_token", ""), "X-Localify-Version": version_actual() }
 
 # Petición con el token. Devuelve { status, body } o null si no hay conexión.
-# Un 401 borra el token (caducado o usuario borrado): la UI vuelve a pedir login.
+# Un 401 borra el token (equipo desvinculado o código cambiado): la UI vuelve a pedir el código.
 fn Json? srv(string metodo, string ruta, Json cuerpo = null, int timeout_ms = 4000):
     Dict<string, string> cab = srv_cab()
     Json r = null
@@ -56,24 +56,6 @@ fn Json? srv(string metodo, string ruta, Json cuerpo = null, int timeout_ms = 40
     if jint(r["status"], 0) == 426:
         state.set("srv_caido", "1", 300000)
     return { "status": jint(r["status"], 0), "body": r["body"] }
-
-# Social en tiempo real (events.lux, cada 1 s, en su propio bloque): mientras la vista
-# Social está abierta, espera larga a GET /activity; cuando cambia la huella, stamp_social
-# viaja en la foto de eventos y la vista se repinta. La primera respuesta solo da la huella.
-# Un servidor antiguo (sin /activity) responde al momento: entonces se espacia a 5 s.
-fn void social_tick():
-    if state.get("social_abierta", "") == "" or not srv_activo() or state.get("social_descanso", "") != "":
-        return
-    string previa = state.get("social_rev", "")
-    int t0 = time.now()
-    Json? r = srv("GET", "/activity?since=" + http.url_encode(previa) + "&wait=25", null, 30000)
-    if r != null and r["status"] == 200:
-        string rev = jstr(r["body"]["rev"], "")
-        if previa != "" and rev != previa:
-            state.set("stamp_social", rev)
-        state.set("social_rev", rev)
-    if time.now() - t0 < 2000 and (r == null or r["status"] != 200 or previa != ""):
-        state.set("social_descanso", "1", 5000)
 
 # ─── Atajos de descarga y búsqueda ───────────────────────────────────────────
 
@@ -128,6 +110,7 @@ fn string srv_id_de(string tid):
     if r == null or r["status"] != 200 or len(jlist(r["body"])) == 0:
         return ""
     state.set("srvext:" + tid, jstr(r["body"][0]["ext"], "mp3"), 3600000)
+    state.set("srvrev:" + tid, str(jint(r["body"][0]["rev"], 0)), 3600000)
     return jstr(r["body"][0]["serverId"], "")
 
 # URL pública de la portada de una pista que el servidor tiene (para Discord).
@@ -144,12 +127,9 @@ fn string srv_portada_url(string tid):
         Json r = await http.get(url, {}, { "timeout_ms": 4000 })
         if jint(r["status"], 0) == 200:
             return url
-        string propia = os.path_join(covers_dir(), "usercover-" + tid + ".jpg")
-        if jint(r["status"], 0) == 404 and os.is_file(propia):
-            Dict<string, string> cab = srv_cab()
-            Json u = await http.put(srv_base() + "/tracks/" + sid + "/cover", { "k": "1" }, cab, { "files": { "cover": propia }, "timeout_ms": 30000 })
-            if jint(u["status"], 0) < 300:
-                return url
+        # el servidor aún no tiene portada: se suben las de la carpeta de la canción
+        if jint(r["status"], 0) == 404 and srv_subir_portadas(tid, sid) > 0:
+            return url
     catch e:
         return ""
     return ""
@@ -204,6 +184,7 @@ fn void srv_precargar(List<string> ids):
         else:
             state.set("srvid:" + tid, sid, 600000)
             state.set("srvext:" + tid, jstr(res[i]["ext"], "mp3"), 3600000)
+            state.set("srvrev:" + tid, str(jint(res[i]["rev"], 0)), 3600000)
             await sqlite.exec("insert or ignore into server_tracks(track_id) values(?)", tid)
 
 # "URL\nCabecera": el motor de audio (audio_engine.cpp) la pasa a ffmpeg con -headers.
@@ -241,17 +222,27 @@ fn bool srv_obtener(string tid):
     return true
 
 # Sube un fichero de audio al servidor. true si lo guardó (o ya lo tenía).
-fn bool srv_poner(string tid, string ruta, string ext, string titulo, string artista, string album, int duracion_ms):
+# `reemplazar`: sustituir el audio de una pista que el servidor ya tiene (editor de curado; `tid`
+# es entonces su id en el servidor).
+fn bool srv_poner(string tid, string ruta, string ext, string titulo, string artista, string album, int duracion_ms, bool reemplazar = false, string local = ""):
     Dict<string, string> cab = srv_cab()
     try:
         Json r = await http.put(srv_base() + "/tracks/" + tid, {
             "title": titulo, "artist": artista, "album": album, "ext": ext,
             "duration_ms": str(duracion_ms),
             "search_norm": normalizar(titulo + " " + artista + " " + album),
-            "title_norm": normalizar(titulo), "artist_norm": normalizar(artista)
+            "title_norm": normalizar(titulo), "artist_norm": normalizar(artista),
+            "replace": reemplazar ? "1" : ""
         }, cab, { "files": { "audio": ruta }, "timeout_ms": 120000 })
-        return jint(r["status"], 0) < 300
+        int st = jint(r["status"], 0)
+        # la versión del audio que tiene ahora el servidor: la de esta copia
+        if st < 300 and jint(jget(r["body"], "rev"), 0) > 0:
+            await sqlite.exec("update audio_files set srv_rev = ? where track_id = ?", jint(r["body"]["rev"], 0), local == "" ? tid : local)
+        if st >= 300:
+            log.warn("Serverify: no se pudo subir " + tid + " (" + str(st) + " " + str(r["body"]) + ")")
+        return st < 300
     catch e:
+        log.warn("Serverify: no se pudo subir " + tid + ": " + str(e))
         state.set("srv_caido", "1", 30000)
         return false
 
@@ -266,7 +257,8 @@ fn void srv_subir(string tid, string ruta, string ext, string titulo, string art
         return
     if srv_id_de(tid) != "":
         return
-    srv_poner(tid, ruta, ext, titulo, artista, album, duracion_ms)
+    if srv_poner(tid, ruta, ext, titulo, artista, album, duracion_ms):
+        srv_subir_portadas(tid, tid)
 
 # ─── Mi biblioteca en el servidor (la "nube") ────────────────────────────────
 
@@ -317,5 +309,72 @@ fn void srv_aportar(string tid, string titulo, string artista, string album):
         if len(af) > 0:
             string ruta = ruta_audio_abs(jstr(af[0]["rel_path"], ""))
             if os.is_file(ruta):
-                srv_poner(tid, ruta, jstr(af[0]["format"], "opus"), titulo, artista, album, jint(af[0]["duration_ms"], 0))
+                if srv_poner(tid, ruta, jstr(af[0]["format"], "opus"), titulo, artista, album, jint(af[0]["duration_ms"], 0)):
+                    srv_subir_portadas(tid, tid)
     srv_alta(tid)
+
+# ─── Portadas y datos de la carpeta de la canción ────────────────────────────
+
+# Sube las portadas de la carpeta de `tid` (cover.jpg, thumb-16x9.jpg y variantes) a la pista
+# `sid` del servidor ("" = buscarla). Devuelve cuántas subió.
+fn int srv_subir_portadas(string tid, string sid):
+    if not srv_activo():
+        return 0
+    if sid == "":
+        sid = srv_id_de(tid)
+    if sid == "":
+        return 0
+    List<Json> ps = portadas_locales(tid)
+    Dict<string, string> cab = srv_cab()
+    int n = 0
+    for int i in range(0, len(ps)):
+        try:
+            Json u = await http.put(srv_base() + "/tracks/" + sid + "/covers/" + jstr(ps[i]["name"], ""), { "k": "1" }, cab,
+                { "files": { "cover": jstr(ps[i]["path"], "") }, "timeout_ms": 30000 })
+            if jint(u["status"], 0) < 300:
+                n = n + 1
+        catch e:
+            state.set("srv_caido", "1", 30000)
+            return n
+    return n
+
+# Baja a la carpeta de `tid` las portadas que el servidor tiene y aquí faltan (el móvil, sin
+# ffmpeg, no puede generar las variantes: las trae hechas).
+fn void srv_bajar_portadas(string tid):
+    string dir = carpeta_abs_de(tid)
+    string sid = state.get("srvid:" + tid, "")
+    if sid == "":
+        sid = srv_id_de(tid)
+    if dir == "" or sid == "":
+        return
+    Json? r = srv("GET", "/tracks/" + sid + "/covers")
+    if r == null or r["status"] != 200:
+        return
+    List<Json> ls = jlist(r["body"])
+    Dict<string, string> cab = srv_cab()
+    for int i in range(0, len(ls)):
+        string n = jstr(ls[i]["name"], "")
+        if n == "" or n.contains("/") or n.contains("..") or os.is_file(os.path_join(dir, n)):
+            continue
+        try:
+            Json d = await http.get(srv_base() + "/tracks/" + sid + "/covers/" + n, cab, { "save_to": os.path_join(dir, n), "timeout_ms": 30000 })
+            if jint(d["status"], 0) != 200:
+                os.remove_file(os.path_join(dir, n))
+        catch e:
+            os.remove_file(os.path_join(dir, n))
+            return
+
+# Título/artista/álbum cambiados aquí: también en el servidor (y su meta.json)
+fn void srv_meta(string tid):
+    if not srv_activo():
+        return
+    string sid = srv_id_de(tid)
+    List<Json> f = await sqlite.query("""select t.title, t.artist_display, coalesce(al.title, '') as album
+        from tracks t left join albums al on al.id = t.album_id where t.id = ?""", tid)
+    if sid == "" or len(f) == 0:
+        return
+    string ti = jstr(f[0]["title"], "")
+    string ar = jstr(f[0]["artist_display"], "")
+    string al = jstr(f[0]["album"], "")
+    srv("PUT", "/tracks/" + sid + "/meta", { "title": ti, "artist": ar, "album": al, "titleNorm": normalizar(ti),
+        "artistNorm": normalizar(ar), "searchNorm": normalizar(ti + " " + ar + " " + al) })

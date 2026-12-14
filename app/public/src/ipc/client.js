@@ -327,8 +327,8 @@ export const stats = {
 get: () => invoke("stats_get") };
 
 /**
-* Servidor común opcional (Serverify). Todo es opcional: sin servidor o sin
-* sesión el backend responde con un error tipado y la app sigue siendo local.
+* Servidor personal opcional (Serverify). Todo es opcional: sin servidor o sin
+* vincular el backend responde con un error tipado y la app sigue siendo local.
 */
 /** Avisos de versión nueva (releases de GitHub). */
 export const actualizaciones = {
@@ -336,77 +336,24 @@ export const actualizaciones = {
 	check: () => invoke("update_check"),
 	install: () => invoke("update_install")
 };
-export const social = {
+export const server = {
 	status: () => invoke("server_status"),
-	connect: (host, port) => invoke("server_connect", {
-		host,
-		port
-	}),
+	/** Vincula este equipo: dirección, puerto y el código del servidor (sale en su log al arrancar). */
+	connect: (host, port, code) => invoke("server_connect", { host, port, code }),
+	/** Desvincula este equipo (y lo quita de la lista del servidor). */
 	disconnect: () => invoke("server_disconnect"),
-	login: (username, password) => invoke("server_login", {
-		username,
-		password
-	}),
-	register: (username, password, displayName, inviteCode = "") => invoke("server_register", {
-		username,
-		password,
-		displayName,
-		inviteCode
-	}),
-	createInvite: () => invoke("server_invite_create"),
-	/** Borra mi cuenta del servidor (con mi contraseña) y cierra la sesión aquí. */
-	deleteAccount: (password) => invoke("server_delete_account", { password }),
-	/** Enlace localify:// que abrió la app (o "" si no hay); se entrega una sola vez. */
-	takeDeepLink: () => invoke("social_deeplink_take"),
-	/** Ajustes › Servidor (solo admins): `GET|PUT|DELETE /api/admin<path>`. */
-	admin: (method, path, body) => invoke("server_admin", { method, path, body }),
-	logout: () => invoke("server_logout"),
 	setUpload: (enabled) => invoke("server_set_upload", { enabled }),
 	setStream: (enabled) => invoke("server_set_stream", { enabled }),
-	setPresence: (enabled) => invoke("server_set_presence", { enabled }),
-	/** Qué oculta mi perfil a los demás: subconjunto de ["top", "time", "library"]. */
-	setPrivacy: (hide) => invoke("social_set_privacy", { hide }),
-	/** Reproducción sincronizada entre mis equipos: ajustes de este equipo + lista de equipos. */
-	syncStatus: () => invoke("social_sync_status"),
-	setSync: (patch) => invoke("social_sync_set", patch),
-	removeDevice: (deviceId) => invoke("social_device_remove", { deviceId }),
-	/** Avisa de lo que suena (título vacío = nada); el servidor lo muestra en Social. */
-	presence: (title, artist) => invoke("social_presence", { title, artist }),
-	/** Social abierta (true) o cerrada: mientras lo esté, el backend avisa de la actividad con `socialChanged`. */
-	watch: (enabled) => invoke("social_watch", { enabled }),
-	/** Sube un lote de la biblioteca descargada; repetir con `next` hasta `done`. */
+	renameDevice: (name) => invoke("server_rename_device", { name }),
+	/** Mis equipos: `{ deviceId (este), devices: [{ deviceId, name, platform, online, active, agoS }] }`. */
+	devices: () => invoke("server_devices"),
+	removeDevice: (deviceId) => invoke("server_device_remove", { deviceId }),
+	/** Que la reproducción pase a sonar en ese equipo. */
+	transfer: (deviceId) => invoke("server_transfer", { deviceId }),
+	me: () => invoke("server_me"),
+	updateMe: (displayName, bio) => invoke("server_update_me", { displayName, bio }),
 	/** Descarga de la nube: trae biblioteca, favoritos y playlists que no tengo; nunca baja lo que ya tengo. */
 	pull: () => invoke("server_pull"),
-	syncLibrary: (offset) => invoke("server_sync_library", { offset }),
-	updateMe: (displayName, bio) => invoke("social_update_me", {
-		displayName,
-		bio
-	}),
-	users: () => invoke("social_users"),
-	user: (username) => invoke("social_user", { username }),
-	playlists: () => invoke("social_playlists"),
-	playlist: (id) => invoke("social_playlist", { id }),
-	/** Invitaciones pendientes para mí (aún no aceptadas). */
-	invitations: () => invoke("social_invitations"),
-	/** Acepto una invitación: la playlist entra en mi biblioteca. */
-	accept: (id) => invoke("social_accept", { id }),
-	/** Rechazo una invitación: no entra. */
-	decline: (id) => invoke("social_decline", { id }),
-	/** Asegura que la playlist vive en el servidor y devuelve su ficha (miembros, visibilidad). */
-	ensure: (playlistId) => invoke("social_ensure", { playlistId }),
-	publish: (playlistId, visibility, collaborative) => invoke("social_publish", {
-		playlistId,
-		visibility,
-		collaborative
-	}),
-	sync: (playlistId) => invoke("social_sync", { playlistId }),
-	importPlaylist: (id) => invoke("social_import", { id }),
-	addMember: (id, username) => invoke("social_add_member", {
-		id,
-		username
-	}),
-	removeMember: (id, username) => invoke("social_remove_member", {
-		id,
-		username
-	})
+	/** Sube un lote de la biblioteca descargada; repetir con `next` hasta `done`. */
+	syncLibrary: (offset) => invoke("server_sync_library", { offset })
 };
