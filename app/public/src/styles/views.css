@@ -2174,3 +2174,25 @@ a.boton { text-decoration: none; }
 .editor__pie { display: flex; justify-content: space-between; gap: var(--sp-3); color: var(--text-subdued); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 .editor__estado { color: var(--text-base); }
 .editor__ayuda { margin: 0; color: var(--text-muted); font-size: var(--fs-xs); }
+
+/* ── Portadas anchas (miniaturas de vídeo) ───────────────────────────────── */
+
+/* Filas, barra, vista ampliada y ficha: el hueco pasa a 16:9. */
+.track__arte:has(> .portada--ancha.is-lista),
+.pb__cover:has(> .portada--ancha.is-lista) {
+  width: auto;
+  flex: 0 0 auto;
+  aspect-ratio: 16 / 9;
+}
+
+.ampliada__arte:has(> .portada--ancha.is-lista),
+.ficha__arte:has(> .portada--ancha.is-lista) {
+  aspect-ratio: 16 / 9;
+}
+
+/* Rejillas: el hueco sigue cuadrado (tarjetas alineadas) y la imagen va entera. */
+.tarjeta__arte > .portada--ancha,
+.destacado__arte > .portada--ancha,
+.perfil__arte > .portada--ancha {
+  object-fit: contain;
+}

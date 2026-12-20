@@ -32,6 +32,11 @@ function asignarSrcConRespaldo(img, ruta, siFallaDelTodo, pequena = false) {
 	};
 	img.src = urlDePortada(ruta, pequena);
 }
+/** Las miniaturas de vídeo son anchas: se marcan para que el CSS no las recorte a un cuadrado. */
+function alCargar(img) {
+	img.classList.toggle("portada--ancha", img.naturalWidth > img.naturalHeight * 1.2);
+	img.classList.add("is-lista");
+}
 /** Filas de tarjetas, con desplazamiento horizontal. */
 export function carrusel(titulo) {
 	const el = nodo("section", "carrusel");
@@ -71,7 +76,7 @@ function ponerImagen(hueco, ruta, pequena = false) {
 	// Hasta que carga no se muestra, para que el icono no salte a la imagen con
 	// un parpadeo intermedio. Si falla de verdad —ni portada, ni problema de
 	// plataforma—, se queda el icono y ya está.
-	img.addEventListener("load", () => img.classList.add("is-lista"));
+	img.addEventListener("load", () => alCargar(img));
 	asignarSrcConRespaldo(img, ruta, () => img.remove(), pequena);
 	hueco.append(img);
 }
@@ -240,7 +245,7 @@ export function comienzoReciclable() {
 	const img = nodo("img", "portada");
 	img.alt = "";
 	img.decoding = "async";
-	img.addEventListener("load", () => img.classList.add("is-lista"));
+	img.addEventListener("load", () => alCargar(img));
 	arte.append(img);
 	let puesto = null;
 	return {
