@@ -15,6 +15,8 @@ fn bool cachear_imagen(string url, string destino):
     if os.is_file(destino) and os.file_size(destino) > 100:
         return true
     if descargar_imagen(url, destino):
+        if url.contains("ytimg.com/"):
+            recortar_franjas(destino)
         return true
     # una miniatura de vídeo que no existe en esa resolución: la siguiente
     string otra = miniatura_alternativa(url)
@@ -40,6 +42,72 @@ fn bool descargar_imagen(string url, string destino):
     if len(bytes) < 100:
         return false
     return await os.write_file(destino, bytes)
+
+# YouTube mete las carátulas cuadradas en un lienzo 16:9 con franjas de un color liso a los lados:
+# si `ruta` es una de esas, se queda solo con el cuadrado central. Devuelve true si la recortó.
+# Una miniatura de verdad (con imagen en los lados) no se toca. Las 4:3 (hqdefault) traen además
+# barras negras arriba y abajo: se mira y se recorta solo su centro 16:9.
+fn bool recortar_franjas(string ruta):
+    if not os.is_file(ruta) or not hay_binario("ffmpeg"):
+        return false
+    # una imagen ya cuadrada da alto 0: ffmpeg falla y no se toca
+    string centro = "crop=iw:'if(gt(iw/ih,1.5),ih,if(gt(iw/ih,1.2),iw*9/16,0))'"
+    # las dos franjas juntas (8 px menos, por el borde de la carátula), promediadas a 16x32
+    string medir = centro + ",split[a][b];[a]crop=(iw-ih)/2-8:ih:0:0[l];[b]crop=(iw-ih)/2-8:ih:iw-ow:0[r];[l][r]hstack,scale=16:32:flags=area,signalstats,metadata=print:file=-"
+    Json m = await os.run("ffmpeg", ["-v", "error", "-i", ruta, "-vf", medir, "-f", "null", "-"])
+    if jint(m["status"], 1) != 0:
+        return false
+    List<string> lineas = jstr(m["stdout"], "").split("\n")
+    Dict<string, int> v = {}
+    for int i in range(0, len(lineas)):
+        if lineas[i].starts_with("lavfi.signalstats."):
+            List<string> kv = lineas[i].slice(len("lavfi.signalstats.")).trim().split("=")
+            if len(kv) == 2 and (kv[0].ends_with("MIN") or kv[0].ends_with("MAX")):
+                v[kv[0]] = int(kv[1])
+    List<string> canales = ["Y", "U", "V"]
+    for int i in range(0, 3):
+        if not v.has(canales[i] + "MIN") or not v.has(canales[i] + "MAX"):
+            return false
+        # en 2500 portadas reales: franjas <= 9, miniaturas de verdad >= 19
+        if v[canales[i] + "MAX"] - v[canales[i] + "MIN"] > 12:
+            return false
+    string tmp = ruta + ".recorte.jpg"
+    Json r = await os.run("ffmpeg", ["-y", "-v", "error", "-i", ruta, "-vf", centro + ",crop=ih:ih", "-frames:v", "1", "-q:v", "2", tmp])
+    if jint(r["status"], 1) != 0 or not os.is_file(tmp) or os.file_size(tmp) < 100:
+        os.remove_file(tmp)
+        return false
+    await os.move(tmp, ruta)
+    return true
+
+# Una sola vez por biblioteca (events.lux): quita las franjas a las portadas guardadas antes de que
+# se hiciera al descargar. Si se cierra a medias, vuelve a empezar: lo ya recortado no se toca.
+fn void franjas_migrar():
+    if ajuste("franjas_recortadas", "") == "1":
+        return
+    if not hay_binario("ffmpeg"):
+        return
+    int n = 0
+    string d = covers_dir()
+    List<string>? nombres = os.list_dir(d)
+    if nombres != null:
+        for int i in range(0, len(nombres)):
+            if nombres[i].ends_with(".jpg") and (nombres[i].starts_with("track2-") or nombres[i].starts_with("album-")):
+                if recortar_franjas(os.path_join(d, nombres[i])):
+                    n = n + 1
+    List<Json> f = await sqlite.query("select track_id from audio_files")
+    for int i in range(0, len(f)):
+        string tid = jstr(f[i]["track_id"], "")
+        if recortar_portadas_carpeta(tid):
+            srv_subir_portadas(tid, "")
+            n = n + 1
+    ajuste_poner("franjas_recortadas", "1")
+    log.info("portadas: " + str(n) + " con franjas, recortadas")
+    if n > 0:
+        tocar_biblioteca()
+
+# Mientras queden portadas por recortar, el navegador no debe quedarse con la versión con franjas.
+fn string cache_portada():
+    return ajuste("franjas_recortadas", "") == "1" ? "public, max-age=604800" : "no-cache"
 
 # Miniatura de un vídeo de YouTube. Las de 4:3 (hqdefault) llevan barras
 # negras horneadas en la propia imagen, y `object-fit: cover` no puede
@@ -110,7 +178,7 @@ fn Json? portada_album_respuesta(string id):
         state.set("sinfoto:album:" + id, "1", 600000)
         return status(404)
     header("Content-Type", "image/jpeg")
-    header("Cache-Control", "public, max-age=604800")
+    header("Cache-Control", cache_portada())
     return send_file(destino, covers_dir())
 
 # Pistas del catálogo del servidor (ids de Spotify, sin álbum ni vídeo conocido): se busca
@@ -156,6 +224,7 @@ fn Json? portada_pista_respuesta(string id, string formato = ""):
     # Ya en disco: servirla sin calcular la URL (que puede costar una búsqueda en YouTube Music)
     if os.is_file(destino) and os.file_size(destino) > 100:
         header("Content-Type", "image/jpeg")
+        header("Cache-Control", cache_portada())
         return send_file(destino, covers_dir())
     if not os.is_file(destino) and state.get("sinfoto:track:" + id, "") != "":
         return status(404)
@@ -185,7 +254,7 @@ fn Json? portada_pista_respuesta(string id, string formato = ""):
         state.set("sinfoto:track:" + id, "1", 1800000)
         return status(404)
     header("Content-Type", "image/jpeg")
-    header("Cache-Control", "public, max-age=604800")
+    header("Cache-Control", cache_portada())
     return send_file(destino, covers_dir())
 
 # `f` = formato de portada (1x1-512, 16x9-1280, 4x3-640...; ver carpetas.lux). Sin él, o si la

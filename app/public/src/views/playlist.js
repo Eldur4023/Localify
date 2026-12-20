@@ -3,10 +3,11 @@ import { alCambiarIdioma, t } from "../i18n/index.js";
 import { mountTrackList } from "../ui/track-list.js";
 import { abrirMenu } from "../ui/menu.js";
 import { cambiarFoto, opcionesDePlaylist } from "../ui/opciones-playlist.js";
-import { zonaDeReordenacion, zonaDeSoltado, TIPO_PISTAS } from "../ui/dnd.js";
+import { zonaDeReordenacion, zonaDeSoltado, TIPO_ENTRADA, TIPO_PISTAS } from "../ui/dnd.js";
 import { botonIcono, icono } from "../ui/icons.js";
 import { ponerImagenDePlaylist } from "../ui/cards.js";
 import { nodo } from "../ui/dom.js";
+import { alRecibir } from "../ipc/events.js";
 /** Entradas por página. La lista es virtualizada: no hace falta traerla entera. */
 const POR_PAGINA = 100;
 export function mountPlaylistView(contenedor, ruta) {
@@ -130,11 +131,12 @@ export function mountPlaylistView(contenedor, ruta) {
 		abrirMenu(x, y, opcionesDePlaylist(accionable(), reacciones));
 	}
 	// ── Arrastrar y soltar ──────────────────────────────────────────────────
-	/** Soltar pistas desde fuera las añade al final. */
+	/** Soltar pistas desde fuera las añade al final. Las filas de aquí también llevan
+	 * `TIPO_PISTAS` (para la barra lateral): sin ignorarlas, reordenar las duplicaría. */
 	const dejarSoltado = zonaDeSoltado(cuerpo, TIPO_PISTAS, async (ids) => {
 		await api.addTracks(playlistId, ids, null);
 		recargar();
-	});
+	}, TIPO_ENTRADA);
 	/** Arrastrar dentro reordena. */
 	const dejarReorden = zonaDeReordenacion(cuerpo, (destino) => destino instanceof Element ? destino.closest(".track") : null, (fila) => Number(fila.dataset["indice"] ?? "0"), async (entryId, indice) => {
 		// Movimiento optimista: la fila salta ya y la recarga confirma. Se puede
@@ -145,10 +147,12 @@ export function mountPlaylistView(contenedor, ruta) {
 		// entrada —que la lista necesita para el menú— y la lista guarda las
 		// pistas. Mover solo una las descuadraría.
 		const desde = detalle?.entries.findIndex((e) => e.entryId === entryId) ?? -1;
+		// El backend cuenta el destino con la entrada ya sacada de la lista.
+		const destino = desde >= 0 && indice > desde ? indice - 1 : indice;
 		if (desde >= 0 && detalle) {
 			const [movida] = detalle.entries.splice(desde, 1);
 			if (movida) {
-				detalle.entries.splice(indice > desde ? indice - 1 : indice, 0, movida);
+				detalle.entries.splice(destino, 0, movida);
 			}
 			trackList.lista.move(desde, indice);
 		}
@@ -157,7 +161,7 @@ export function mountPlaylistView(contenedor, ruta) {
 		// vuelve a poblar la lista virtualizada de cero). Solo hace falta corregir
 		// la vista si el `UPDATE` falla de verdad.
 		try {
-			await api.reorder(playlistId, entryId, indice);
+			await api.reorder(playlistId, entryId, destino);
 		} catch (error) {
 			console.error("Fallo al reordenar la playlist, recargando", error);
 			recargar();
@@ -172,10 +176,15 @@ export function mountPlaylistView(contenedor, ruta) {
 		pintarCabecera();
 		trackList.lista.refresh();
 	}
+	// Un cambio hecho fuera de esta vista (menú de la barra lateral, otro equipo) también la repinta.
+	const dejarEventos = alRecibir((evento) => {
+		if (evento.type === "playlistChanged" && evento.kind !== "reordered") recargar();
+	});
 	etiquetas();
 	const dejarIdioma = alCambiarIdioma(etiquetas);
 	return { destroy() {
 		dejarIdioma();
+		dejarEventos();
 		dejarSoltado();
 		dejarReorden();
 		trackList.destroy();

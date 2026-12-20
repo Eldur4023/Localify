@@ -196,6 +196,36 @@ fn void borrar_variantes(string dir):
     for int i in range(0, len(vs)):
         os.remove_file(os.path_join(dir, "cover-" + vs[i][0] + ".jpg"))
 
+# Una "miniatura" que era la carátula cuadrada con franjas (ya recortada o no) no es una 16:9: pasa a
+# ser cover.jpg, o sobra si ya hay una.
+fn bool miniatura_cuadrada_a_portada(string dir):
+    string ancha = os.path_join(dir, "thumb-16x9.jpg")
+    string cuadrada = os.path_join(dir, "cover.jpg")
+    recortar_franjas(ancha)
+    if not os.is_file(ancha) or not imagen_cuadrada(ancha):
+        return false
+    if os.is_file(cuadrada):
+        os.remove_file(ancha)
+    else:
+        await os.move(ancha, cuadrada)
+    return true
+
+fn bool imagen_cuadrada(string ruta):
+    Json r = await os.run("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", ruta])
+    List<string> wh = jstr(r["stdout"], "").trim().split(",")
+    return jint(r["status"], 1) == 0 and len(wh) == 2 and wh[0] == wh[1]
+
+# Quita las franjas a las portadas ya guardadas en la carpeta de una pista. true si cambió alguna.
+fn bool recortar_portadas_carpeta(string tid):
+    string dir = carpeta_abs_de(tid)
+    if dir == "":
+        return false
+    bool portada = recortar_franjas(os.path_join(dir, "cover.jpg"))
+    bool mini = miniatura_cuadrada_a_portada(dir)
+    if portada or mini:
+        generar_variantes(dir, true)
+    return portada or mini
+
 # Completa las portadas de la carpeta de una pista: cover.jpg (la puesta a mano, la del álbum o la
 # que ya estaba en la caché) y thumb-16x9.jpg (miniatura del vídeo). `red` = puede descargar.
 fn void poner_portadas_carpeta(string tid, bool red):
@@ -221,6 +251,7 @@ fn void poner_portadas_carpeta(string tid, bool red):
         string yid = youtube_id_de_pista(tid)
         if yid != "":
             cachear_imagen(url_miniatura_video(yid), ancha)
+    miniatura_cuadrada_a_portada(dir)
     # sin álbum: la portada de la caché (miniatura o búsqueda) hace de cover.jpg
     if not os.is_file(cuadrada) and not os.is_file(ancha):
         string cache = os.path_join(covers_dir(), "track2-" + tid + ".jpg")

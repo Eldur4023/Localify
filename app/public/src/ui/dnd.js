@@ -42,7 +42,7 @@
 /** Tipo MIME de un arrastre de pistas. El contenido es JSON con sus IDs. */
 export const TIPO_PISTAS = "application/x-localify-tracks";
 /** Tipo MIME de un arrastre de entradas de playlist, para reordenar. */
-const TIPO_ENTRADA = "application/x-localify-entry";
+export const TIPO_ENTRADA = "application/x-localify-entry";
 /** Tipo MIME de un arrastre de una playlist entera, para reordenarlas entre sí. */
 export const TIPO_PLAYLIST = "application/x-localify-playlist";
 /** Marca un elemento como origen de arrastre de pistas. */
@@ -92,10 +92,13 @@ export function reordenable(el, entryId, tipo = TIPO_ENTRADA) {
 *
 * `manejar` recibe los identificadores. Si falla, la zona no se queda marcada:
 * un error no debe dejar la interfaz con un resaltado permanente.
+*
+* `ignorar`: tipo que, si también viene en el arrastre, hace que la zona no reaccione.
 */
-export function zonaDeSoltado(el, tipo, manejar) {
+export function zonaDeSoltado(el, tipo, manejar, ignorar = null) {
+	const ajeno = (e) => ignorar !== null && e.dataTransfer?.types.includes(ignorar);
 	const alPasar = (e) => {
-		if (!e.dataTransfer?.types.includes(tipo)) return;
+		if (!e.dataTransfer?.types.includes(tipo) || ajeno(e)) return;
 		// Sin esto, `drop` no se dispara nunca.
 		e.preventDefault();
 		e.dataTransfer.dropEffect = "copy";
@@ -105,7 +108,7 @@ export function zonaDeSoltado(el, tipo, manejar) {
 	const alSoltar = (e) => {
 		const crudo = e.dataTransfer?.getData(tipo);
 		el.classList.remove("is-drop-target");
-		if (!crudo) return;
+		if (!crudo || ajeno(e)) return;
 		e.preventDefault();
 		let datos;
 		try {

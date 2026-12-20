@@ -44,6 +44,10 @@ every "1s":
 every "1s":
     carpetas_migrar_tick()
 
+# Portadas guardadas con las franjas de YouTube a los lados: se recortan una vez (covers.lux).
+every "5s":
+    franjas_migrar()
+
 # Lo que baja del servidor común (hasta 120 s de timeout) en su propio bloque: no frena el tick.
 every "1s":
     srv_descargas_tick()

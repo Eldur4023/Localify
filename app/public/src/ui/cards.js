@@ -21,9 +21,10 @@ import { nodo } from "./dom.js";
 * `pequena`: miniatura de <= 64 px. Añade `s=s`, que el backend puede usar para servir una
 * variante reducida; si no la conoce, ignora el parámetro y sirve la imagen de siempre.
 * Único sitio donde se decide la URL de una portada.
+* `r=1`: las portadas con franjas de YouTube ya se recortan; con otra URL el navegador suelta las viejas.
 */
 function urlDePortada(ruta, pequena) {
-	return `/api/cover/${ruta}${pequena ? (ruta.includes("?") ? "&" : "?") + "s=s" : ""}`;
+	return `/api/cover/${ruta}${ruta.includes("?") ? "&" : "?"}r=1${pequena ? "&s=s" : ""}`;
 }
 function asignarSrcConRespaldo(img, ruta, siFallaDelTodo, pequena = false) {
 	img.onerror = () => {
@@ -210,7 +211,7 @@ export function ponerImagenDePlaylist(hueco, p, pequena = false) {
 		const img = nodo("img", "portada");
 		img.alt = "";
 		img.decoding = "async";
-		img.addEventListener("load", () => img.classList.add("is-lista"));
+		img.addEventListener("load", () => alCargar(img));
 		asignarSrcConRespaldo(img, `playlist/${encodeURIComponent(p.id)}?v=${p.updatedAt}`, () => img.remove(), pequena);
 		hueco.append(img);
 		return;

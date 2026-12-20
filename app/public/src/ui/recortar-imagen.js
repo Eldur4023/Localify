@@ -24,7 +24,11 @@ export function recortarImagen(archivo, salida = 512, aspecto = 1) {
 			URL.revokeObjectURL(url);
 			resolver(null);
 		});
-		img.addEventListener("load", () => abrir(img, url, salida, aspecto, resolver));
+		img.addEventListener("load", () => {
+			// sin aspecto (portadas de lista): una imagen ancha se queda en 16:9
+			const ancha = aspecto === null && img.naturalWidth > img.naturalHeight * 1.2;
+			abrir(img, url, ancha ? 1280 : salida, ancha ? 16 / 9 : aspecto ?? 1, resolver);
+		});
 		img.src = url;
 	});
 }
@@ -41,7 +45,7 @@ export function elegirImagen(salida = 600) {
 		selector.addEventListener("change", () => {
 			const archivo = selector.files?.[0];
 			if (!archivo) return resolver(null);
-			void recortarImagen(archivo, salida).then((blob) => resolver(blob ? new File([blob], archivo.name, { type: "image/jpeg" }) : null));
+			void recortarImagen(archivo, salida, null).then((blob) => resolver(blob ? new File([blob], archivo.name, { type: "image/jpeg" }) : null));
 		});
 		selector.click();
 	});

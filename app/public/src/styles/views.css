@@ -2179,14 +2179,20 @@ a.boton { text-decoration: none; }
 
 /* Filas, barra, vista ampliada y ficha: el hueco pasa a 16:9. */
 .track__arte:has(> .portada--ancha.is-lista),
-.pb__cover:has(> .portada--ancha.is-lista) {
+.pb__cover:has(> .portada--ancha.is-lista),
+.sidebar__arte:has(> .portada--ancha.is-lista) {
   width: auto;
   flex: 0 0 auto;
   aspect-ratio: 16 / 9;
 }
 
-.ampliada__arte:has(> .portada--ancha.is-lista),
+.ampliada__arte:has(> .portada--ancha.is-lista) {
+  aspect-ratio: 16 / 9;
+}
+
+/* Ficha: misma altura que la cuadrada; crece a lo ancho. */
 .ficha__arte:has(> .portada--ancha.is-lista) {
+  width: calc(clamp(120px, 14vw, 192px) * 16 / 9);
   aspect-ratio: 16 / 9;
 }
 
@@ -2194,5 +2200,15 @@ a.boton { text-decoration: none; }
 .tarjeta__arte > .portada--ancha,
 .destacado__arte > .portada--ancha,
 .perfil__arte > .portada--ancha {
+  object-fit: contain;
+}
+
+/* Barra plegada: no hay sitio a lo ancho, la imagen va entera en el cuadrado. */
+.is-lateral-colapsada .sidebar__arte:has(> .portada--ancha.is-lista) {
+  width: 48px;
+  aspect-ratio: auto;
+}
+
+.is-lateral-colapsada .sidebar__arte > .portada--ancha {
   object-fit: contain;
 }
