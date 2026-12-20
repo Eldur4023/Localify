@@ -274,25 +274,54 @@ export function mountTrackList(contenedor, opciones) {
 	*/
 	function cabeceraDeColumnas() {
 		const fila = nodo("div", "lista__cabecera");
-		fila.setAttribute("aria-hidden", "true");
+		// Con columnas que ordenan sí hay algo accionable: los botones se anuncian.
+		if (!opciones.ordenar) fila.setAttribute("aria-hidden", "true");
 		const celda = (clase, texto) => {
 			const span = nodo("span", `track__${clase}`, texto);
 			return span;
 		};
+		/** Título de columna; si la vista sabe ordenar, pulsarlo ordena por `campo`. */
+		const titulo = (campo, contenido) => {
+			if (!opciones.ordenar) return contenido;
+			const b = nodo("button", "lista__orden");
+			b.type = "button";
+			b.append(contenido);
+			b.addEventListener("click", () => {
+				const orden = opciones.ordenar(campo);
+				for (const otro of fila.querySelectorAll(".lista__orden")) {
+					otro.classList.remove("is-asc", "is-desc");
+					otro.removeAttribute("aria-pressed");
+				}
+				if (orden) {
+					b.classList.add(orden.startsWith("-") ? "is-desc" : "is-asc");
+					b.setAttribute("aria-pressed", "true");
+				}
+			});
+			return b;
+		};
+		const principal = celda("main", "");
+		principal.append(titulo("title", t("tracks.col.title")));
+		if (opciones.ordenar) principal.append(titulo("artist", t("library.sort.artist")));
 		fila.append(
 			celda("index", "#"),
 			// El hueco de la carátula no se titula, pero tiene que ocupar: sin él,
 			// "Título" empezaría cuarenta píxeles a la izquierda de los títulos.
 			celda("hueco", ""),
-			celda("main", t("tracks.col.title"))
+			principal
 		);
-		if (opciones.conAlbum === true) fila.append(celda("album", t("tracks.col.album")));
+		if (opciones.conAlbum === true) {
+			const album = celda("album", "");
+			album.append(titulo("album", t("tracks.col.album")));
+			fila.append(album);
+		}
 		if (opciones.conFecha === true) fila.append(celda("added", t("tracks.col.added")));
 		// La duración se titula con un reloj y no con la palabra: "Duración" no cabe
 		// en las cinco cifras que ocupa la columna.
 		const reloj = celda("time", "");
 		reloj.title = t("tracks.col.duration");
-		reloj.append(icono("clock", 16));
+		const boton = titulo("duration", icono("clock", 16));
+		if (opciones.ordenar) boton.setAttribute("aria-label", t("tracks.col.duration"));
+		reloj.append(boton);
 		fila.append(reloj);
 		// Mismo motivo que el hueco de la carátula: la columna de estado no tiene
 		// texto que titular, pero tiene que ocupar su sitio para que "Duración" no

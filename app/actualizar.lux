@@ -2,7 +2,7 @@
 #
 # Al abrir la app y luego cada 6 h se pregunta a la API de GitHub por la última release. Si es más nueva que la
 # instalada, la interfaz enseña un aviso; "Actualizar" descarga el instalador de ESTA plataforma y lo
-# aplica: Windows (installer.exe /S y reabre), Linux (.deb con pkexec, o sustituye el binario si está en
+# aplica: Windows (localify-X.Y.Z-setup.exe /S y reabre), Linux (.deb con pkexec, o sustituye el binario si está en
 # una carpeta del usuario) y Android (la interfaz llama al puente nativo: lo instala el sistema).
 # La versión instalada es app/version.txt (una sola fuente: también la leen los scripts de empaquetado y Gradle).
 
@@ -69,7 +69,7 @@ fn string nombre_asset(List<Json> assets):
             if n.ends_with(".apk"):
                 return n
         elif es_windows():
-            if n == "installer.exe":
+            if n.ends_with("-setup.exe"):
                 return n
         elif instalado_con_deb():
             if n.ends_with("_amd64.deb"):

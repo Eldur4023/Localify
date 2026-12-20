@@ -222,6 +222,9 @@ fn Json contexto_desde_args(Json args, string track_id):
     if cx == null:
         return { "kind": "single" }
     string kind = jstr(cx["kind"], "single")
+    # playlist ordenada por una columna: la cola sigue el orden que se ve
+    if kind == "playlist" and jstr(cx["sort"], "") != "":
+        return { "kind": kind, "id": jstr(cx["id"], ""), "sort": jstr(cx["sort"], "") }
     if kind == "album" or kind == "playlist" or kind == "artist":
         return { "kind": kind, "id": jstr(cx["id"], "") }
     if kind == "search":
@@ -239,8 +242,11 @@ fn List<string> pistas_de_contexto_dto(Json cx, string track_id):
         List<Json> f = await sqlite.query("select t.id as id from tracks t where t.album_id = ? order by t.disc_number, t.track_number, t.id", id)
         return ids_de_filas(f)
     if kind == "playlist":
-        List<Json> f = await sqlite.query("select pi.track_id as id from playlist_items pi where pi.playlist_id = ? order by pi.position", id)
-        return ids_de_filas(f)
+        List<Json> f = entradas_playlist(id, jstr(cx["sort"], ""), -1, 0)
+        List<string> ids = []
+        for int i in range(0, len(f)):
+            ids.add(jstr(f[i]["track_id"], ""))
+        return ids
     if kind == "artist":
         List<Json> f = await sqlite.query("""
             select t.id as id from tracks t
@@ -288,7 +294,7 @@ post endpoint("/api/invoke", PeticionInvoke p):
 # próximo sondeo (≤ 1 s), sin hacer esperar al clic.
 fn Json despachar(string cmd, Json args):
     Json r = await despachar_base(cmd, args)
-    if cmd.starts_with("playlist_") and cmd != "playlist_list" and cmd != "playlist_detail" and srv_sesion():
+    if cmd.starts_with("playlist_") and cmd != "playlist_list" and cmd != "playlist_detail" and cmd != "playlist_export" and srv_sesion():
         state.remove("srv_rec")
     return r
 
@@ -453,7 +459,9 @@ fn Json despachar_base(string cmd, Json args):
         tocar_playlists()
         return null
     if cmd == "playlist_detail":
-        return await cmd_playlist_detail(arg_str(args, "playlistId", ""), jget(args, "page"))
+        return await cmd_playlist_detail(arg_str(args, "playlistId", ""), jget(args, "page"), arg_str(args, "sort", ""))
+    if cmd == "playlist_export":
+        return await cmd_playlist_exportar(arg_str(args, "playlistId", ""), arg_str(args, "sort", ""))
     if cmd == "playlist_add_tracks":
         await cmd_playlist_add(args)
         tocar_playlists()

@@ -54,6 +54,10 @@ export function mountPlaylistView(contenedor, ruta) {
 	contenedor.replaceChildren(el);
 	let detalle = null;
 	let offset = 0;
+	/** Columna por la que se ve ordenada ("" = el orden de la playlist). No cambia la playlist. */
+	let orden = "";
+	/** Sube en cada recarga, para descartar una página pedida antes de ella. */
+	let vuelta = 0;
 	/** Imagen ya pintada, para no rehacerla en cada repintado. */
 	let imagenPintada = "";
 	const trackList = mountTrackList(cuerpo, {
@@ -62,19 +66,31 @@ export function mountPlaylistView(contenedor, ruta) {
 		conFecha: true,
 		contexto: () => ({
 			kind: "playlist",
-			id: playlistId
+			id: playlistId,
+			sort: orden
 		}),
+		/** Cada pulsación: ascendente, descendente y vuelta al orden de la playlist. */
+		ordenar(campo) {
+			orden = orden === campo ? `-${campo}` : orden === `-${campo}` ? "" : campo;
+			trackList.refrescar();
+			return orden;
+		},
 		entryIdDe: (_pista, indice) => detalle?.entries[indice]?.entryId,
 		alQuitar: () => recargar(),
 		reiniciarOrigen() {
 			detalle = null;
 			offset = 0;
+			vuelta += 1;
 		},
 		async cargar() {
+			const mia = vuelta;
 			const pagina = await api.detail(playlistId, page({
 				limit: POR_PAGINA,
 				offset
-			}));
+			}), orden);
+			// De antes de una recarga: la lista también la descarta, y mezclarla aquí
+			// descuadraría `entries` con las filas.
+			if (mia !== vuelta) return { items: [], hasMore: false };
 			if (!detalle) {
 				detalle = pagina;
 			} else {
@@ -117,7 +133,8 @@ export function mountPlaylistView(contenedor, ruta) {
 			id: playlistId,
 			name: detalle?.name ?? "",
 			hasOwnCover: detalle?.hasOwnCover ?? false,
-			description: detalle?.description ?? null
+			description: detalle?.description ?? null,
+			sort: orden
 		};
 	}
 	const reacciones = {
@@ -137,8 +154,8 @@ export function mountPlaylistView(contenedor, ruta) {
 		await api.addTracks(playlistId, ids, null);
 		recargar();
 	}, TIPO_ENTRADA);
-	/** Arrastrar dentro reordena. */
-	const dejarReorden = zonaDeReordenacion(cuerpo, (destino) => destino instanceof Element ? destino.closest(".track") : null, (fila) => Number(fila.dataset["indice"] ?? "0"), async (entryId, indice) => {
+	/** Arrastrar dentro reordena, salvo que se esté viendo ordenada por una columna. */
+	const dejarReorden = zonaDeReordenacion(cuerpo, (destino) => orden === "" && destino instanceof Element ? destino.closest(".track") : null, (fila) => Number(fila.dataset["indice"] ?? "0"), async (entryId, indice) => {
 		// Movimiento optimista: la fila salta ya y la recarga confirma. Se puede
 		// porque reordenar es un solo `UPDATE` y no falla salvo que la
 		// playlist haya desaparecido.

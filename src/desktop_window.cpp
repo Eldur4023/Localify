@@ -130,6 +130,7 @@ std::string DesktopWindow::pick_file(const std::string& suggested_name, bool sav
                 "_Cancel", GTK_RESPONSE_CANCEL,
                 ctx->save_mode ? "_Save" : "_Open", GTK_RESPONSE_ACCEPT,
                 nullptr);
+            gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
             if (ctx->save_mode && !ctx->suggested_name.empty())
                 gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog),
                                                    ctx->suggested_name.c_str());

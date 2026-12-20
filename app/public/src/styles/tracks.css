@@ -57,6 +57,27 @@
   flex: 0 0 calc(28px + 40px + var(--sp-4));
 }
 
+.lista__cabecera .track__main {
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: var(--sp-4);
+}
+
+.lista__orden {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  letter-spacing: inherit;
+}
+
+.lista__orden:hover,
+.lista__orden.is-asc,
+.lista__orden.is-desc { color: var(--text-base); }
+
+.lista__orden.is-asc::after { content: "▲"; font-size: 8px; }
+.lista__orden.is-desc::after { content: "▼"; font-size: 8px; }
+
 .lista__cabecera .track__time {
   display: flex;
   justify-content: flex-end;

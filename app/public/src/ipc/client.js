@@ -224,10 +224,14 @@ export const playlists = {
 		name
 	}),
 	remove: (playlistId) => invoke("playlist_delete", { playlistId }),
-	detail: (playlistId, req = page()) => invoke("playlist_detail", {
+	/** `sort`: "" (el de la playlist), "title", "artist", "album" o "duration"; con "-" delante, al revés. */
+	detail: (playlistId, req = page(), sort = "") => invoke("playlist_detail", {
 		playlistId,
-		page: req
+		page: req,
+		sort
 	}),
+	/** Nombres de las canciones a un .txt (diálogo nativo); en el móvil devuelve `text`. */
+	exportNames: (playlistId, sort = "") => invoke("playlist_export", { playlistId, sort }),
 	addTracks: (playlistId, trackIds, atIndex = null) => invoke("playlist_add_tracks", {
 		playlistId,
 		trackIds,

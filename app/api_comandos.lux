@@ -722,7 +722,58 @@ fn Json cmd_playlist_list():
         out.add(playlist_summary_dto(filas[i]))
     return out
 
-fn Json cmd_playlist_detail(string plid, Json? page):
+# Orden de las canciones de una playlist: "" = el suyo; "title", "artist", "album" o "duration"
+# (con "-" delante, al revés). Los valores vacíos van siempre al final.
+fn string orden_playlist(string orden):
+    bool desc = orden.starts_with("-")
+    string campo = desc ? orden.slice(1) : orden
+    string sentido = desc ? " desc" : " asc"
+    if campo == "title":
+        return " order by t.title_norm" + sentido + ", pi.position"
+    if campo == "artist":
+        return " order by t.artist_norm = '', t.artist_norm" + sentido + ", t.title_norm, pi.position"
+    if campo == "album":
+        return " order by coalesce(al.title_norm, '') = '', al.title_norm" + sentido + ", al.id, t.disc_number, t.track_number, pi.position"
+    if campo == "duration":
+        return " order by t.duration_ms" + sentido + ", pi.position"
+    return " order by pi.position asc"
+
+# Entradas de una playlist en ese orden (limite < 0 = todas)
+fn List<Json> entradas_playlist(string plid, string orden, int limite, int offset):
+    string consulta = """
+        select pi.id as entry_id, pi.track_id, pi.added_at, t.title, t.artist_display from playlist_items pi
+        join tracks t on t.id = pi.track_id left join albums al on al.id = t.album_id
+        where pi.playlist_id = ?""" + orden_playlist(orden) + " limit ? offset ?"
+    List<Json> filas = await sqlite.query(consulta, plid, limite, offset)
+    return filas
+
+# Nombres de las canciones ("Artista - Título", una por línea). En escritorio pregunta dónde
+# guardar el .txt; en el móvil no hay diálogo: devuelve el texto y la interfaz lo copia.
+fn Json cmd_playlist_exportar(string plid, string orden):
+    List<Json> f = await sqlite.query("select name from playlists where id = ?", plid)
+    if len(f) == 0:
+        return error_api("NOT_FOUND", "error.not_found").status(404)
+    List<Json> filas = entradas_playlist(plid, orden, -1, 0)
+    List<string> lineas = []
+    for int i in range(0, len(filas)):
+        string artista = jstr(filas[i]["artist_display"], "")
+        lineas.add((artista == "" ? "" : artista + " - ") + jstr(filas[i]["title"], ""))
+    string texto = lineas.join("\n") + "\n"
+    if en_movil():
+        return { "text": texto }
+    string ruta = await window.save_file(carpeta_segura(jstr(f[0]["name"], ""), "playlist") + ".txt")
+    if ruta == "":
+        return { "cancelled": true }
+    bool ok = false
+    try:
+        ok = await os.write_file(ruta, texto)
+    catch e:
+        log.warn("exportar playlist: " + str(e))
+    if not ok:
+        return error_api("WRITE_FAILED", "playlist.export_failed").status(500)
+    return { "path": ruta }
+
+fn Json cmd_playlist_detail(string plid, Json? page, string orden = ""):
     int offset = page == null ? 0 : jint(jget(page, "offset"), 0)
     int limite = page == null ? 0 : jint(jget(page, "limit"), 0)
     if offset < 0:
@@ -734,17 +785,7 @@ fn Json cmd_playlist_detail(string plid, Json? page):
     if len(f) == 0:
         return error_api("NOT_FOUND", "error.not_found").status(404)
     Json resumen = playlist_summary_dto(f[0])
-    List<Json> items = []
-    if limite > 0:
-        items = await sqlite.query("""
-            select pi.id as entry_id, pi.track_id, pi.added_at from playlist_items pi
-            where pi.playlist_id = ? order by pi.position asc limit ? offset ?
-            """, plid, limite, offset)
-    else:
-        items = await sqlite.query("""
-            select pi.id as entry_id, pi.track_id, pi.added_at from playlist_items pi
-            where pi.playlist_id = ? order by pi.position asc
-            """, plid)
+    List<Json> items = limite > 0 ? entradas_playlist(plid, orden, limite, offset) : entradas_playlist(plid, orden, -1, 0)
     # Una sola consulta para todas las pistas: con `track_row_por_id` por
     # entrada, abrir una playlist de 500 canciones eran 500 viajes a SQLite
     # antes de pintar nada (y en el móvil se notaba muchísimo).

@@ -85,6 +85,15 @@ export async function borrar(p, reacciones) {
 	await playlists.remove(p.id);
 	reacciones.alBorrar?.();
 }
+/** Exporta los nombres de las canciones, en el orden en que se están viendo (`p.sort`). */
+async function exportar(p) {
+	try {
+		const r = await playlists.exportNames(p.id, p.sort ?? "");
+		if (r.text !== undefined) await navigator.clipboard.writeText(r.text);
+	} catch (e) {
+		mostrarError(t("playlist.export_failed"), String(e));
+	}
+}
 /** Menú contextual de una playlist. */
 export function opcionesDePlaylist(p, reacciones = {}) {
 	const menu = [
@@ -110,6 +119,12 @@ export function opcionesDePlaylist(p, reacciones = {}) {
 		etiqueta: t("playlist.download"),
 		icono: "download",
 		ejecutar: () => void playlists.download(p.id).catch((e) => mostrarError(t("playlist.download"), String(e)))
+	});
+	menu.push({
+		clave: "export",
+		etiqueta: t(globalThis.AndroidBridge ? "playlist.copy_names" : "playlist.export"),
+		icono: "copy",
+		ejecutar: () => void exportar(p)
 	});
 	// Solo si hay algo que quitar: una opción permanentemente inerte enseña a
 	// desconfiar del menú entero.
