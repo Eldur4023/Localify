@@ -269,7 +269,7 @@ fn string portada_de_carpeta(string tid, string formato):
         string v = os.path_join(dir, "cover-" + formato + ".jpg")
         if os.is_file(v):
             return v
-    List<string> orden = ["cover.jpg", "cover-1x1-512.jpg", "thumb-16x9.jpg"]
+    List<string> orden = ["cover.jpg", "thumb-16x9.jpg", "cover-1x1-512.jpg"]
     for int i in range(0, len(orden)):
         string p = os.path_join(dir, orden[i])
         if os.is_file(p):
