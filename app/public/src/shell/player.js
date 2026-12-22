@@ -96,6 +96,7 @@ export function mountPlayerBar(contenedor, opciones) {
 	// ── Derecha: cola, letra, volumen ───────────────────────────────────────
 	const derecha = nodo("div", "pb__right");
 	const cola = botonIcono("queue", "", opciones.alAbrirCola, { tamano: 18 });
+	const dormir = botonIcono("clock", "", () => menuDormir(), { tamano: 18 });
 	const ampliar = botonIcono("expand", "", opciones.alAmpliar, { tamano: 18 });
 	const silencio = botonIcono("volume", "", () => void alternarSilencio(), { tamano: 18 });
 	const volumen = document.createElement("input");
@@ -104,7 +105,7 @@ export function mountPlayerBar(contenedor, opciones) {
 	volumen.max = "100";
 	volumen.value = "100";
 	volumen.className = "pb__volume";
-	derecha.append(dispositivo.boton, cola, ampliar, silencio, volumen);
+	derecha.append(dispositivo.boton, dormir, cola, ampliar, silencio, volumen);
 	contenedor.append(info, centro, derecha);
 	// ── Estado local ────────────────────────────────────────────────────────
 	let estado = null;
@@ -130,6 +131,7 @@ export function mountPlayerBar(contenedor, opciones) {
 		cola.title = t("player.queue");
 		ampliar.setAttribute("aria-label", t("player.expand"));
 		ampliar.title = t("player.expand");
+		pintarDormir();
 		volumen.setAttribute("aria-label", t("player.volume"));
 		rango.setAttribute("aria-label", t("player.play"));
 		pintarBoton();
@@ -192,6 +194,7 @@ export function mountPlayerBar(contenedor, opciones) {
 		}
 		total.textContent = duracion(nuevo.durationMs);
 		aleatorio.classList.toggle("is-active", nuevo.shuffle);
+		pintarDormir();
 		volumen.value = String(Math.round(nuevo.volume * 100));
 		pintarVolumen();
 		pintarBoton();
@@ -210,6 +213,23 @@ export function mountPlayerBar(contenedor, opciones) {
 	/** Colorea la parte llena de la barra de volumen. */
 	function pintarVolumen() {
 		volumen.style.setProperty("--avance", `${volumen.value}%`);
+	}
+	/** Temporizador de apagado: "" (sin poner), "track" o el instante en que para. */
+	function pintarDormir() {
+		const s = estado?.sleep ?? "";
+		dormir.classList.toggle("is-active", s !== "");
+		const etiqueta = s === "" ? t("sleep.title") : s === "track" ? t("sleep.on_track")
+			: t("sleep.on_minutes", { time: new Date(Number(s)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) });
+		dormir.setAttribute("aria-label", etiqueta);
+		dormir.title = etiqueta;
+	}
+	function menuDormir() {
+		const poner = (modo, min) => () => void player.setSleep(modo, min).then(pintar);
+		const caja = dormir.getBoundingClientRect();
+		const opciones = [15, 30, 45, 60, 90].map((m) => ({ clave: `m${m}`, etiqueta: t("sleep.minutes", { count: m }), ejecutar: poner("minutes", m) }));
+		opciones.push({ clave: "track", separar: true, etiqueta: t("sleep.end_of_track"), ejecutar: poner("track") });
+		if (estado?.sleep) opciones.push({ clave: "off", separar: true, etiqueta: t("sleep.off"), icono: "close", ejecutar: poner("off") });
+		abrirMenu(caja.left, caja.top, opciones);
 	}
 	async function alternarAleatorio() {
 		pintar(await player.setShuffle(!(estado?.shuffle ?? false)));
@@ -310,7 +330,7 @@ export function mountPlayerBar(contenedor, opciones) {
 	* ya los activa con espacio, y hacerlo también aquí alternaría dos veces.
 	*/
 	const alEspacio = (e) => {
-		if (e.code !== "Space" || e.repeat) return;
+		if (e.code !== "Space" || e.repeat || e.defaultPrevented) return;
 		const activo = document.activeElement;
 		const escribiendo = activo instanceof HTMLInputElement && activo.type !== "range" || activo instanceof HTMLTextAreaElement || activo instanceof HTMLSelectElement || activo instanceof HTMLElement && activo.isContentEditable;
 		const yaLoManeja = activo instanceof HTMLButtonElement || activo instanceof HTMLAnchorElement;

@@ -21,13 +21,15 @@
 * blanco pasa desapercibido durante meses; `[playlist.rename]` en pantalla se
 * arregla el mismo día.
 */
-// Solo se carga el catálogo del idioma activo (el otro, al cambiar). es y en
+// Solo se carga el catálogo del idioma activo (los otros, al cambiar). Todos
 // tienen las mismas claves, así que no hace falta catálogo de respaldo.
 // shortcut: top-level await (WebKitGTK >= 2.34, WebView >= 89); si falta, pasar a import estático.
 const CATALOGOS = {};
 async function cargarCatalogo(id) {
 	CATALOGOS[id] ??= (await import(`./${id}.js`)).default;
 }
+/** Idiomas disponibles, cada uno con su propio nombre. */
+export const IDIOMAS = { en: "English", es: "Español", it: "Italiano", fr: "Français", de: "Deutsch" };
 /** Clave del ajuste guardado en el navegador. */
 const ALMACEN = "localify.idioma";
 let actual = detectar();
@@ -41,8 +43,9 @@ await cargarCatalogo(actual);
 */
 function detectar() {
 	const guardado = globalThis.localStorage?.getItem(ALMACEN);
-	if (guardado === "es" || guardado === "en") return guardado;
-	return globalThis.navigator?.language?.startsWith("es") ? "es" : "en";
+	if (guardado in IDIOMAS) return guardado;
+	const sistema = globalThis.navigator?.language?.slice(0, 2);
+	return sistema in IDIOMAS ? sistema : "en";
 }
 const registrados = [];
 const oyentes = new Set();

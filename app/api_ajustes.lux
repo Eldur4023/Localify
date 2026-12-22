@@ -148,7 +148,7 @@ fn Json cmd_settings_get():
     if integraciones == null:
         integraciones = { "discordEnabled": false, "discordClientId": null }
     return {
-        "language": ajuste("language", "es"),
+        "language": ajuste("language", "en"),
         "libraryPath": biblioteca_raiz(),
         "audio": audio,
         "download": download,
@@ -178,7 +178,7 @@ fn Json cmd_settings_patch(Json cambios):
     if jget(cambios, "integrations") != null:
         actuales["integrations"] = jget(cambios, "integrations")
     if jget(cambios, "language") != null:
-        ajuste_poner("language", jstr(jget(cambios, "language"), "es"))
+        ajuste_poner("language", jstr(jget(cambios, "language"), "en"))
     ajuste_poner("settings_json", str(actuales))
     # EQ y crossfade, en el acto; la salida solo si cambió (reabrirla corta el sonido).
     motor_aplicar_ajustes(otra_salida)

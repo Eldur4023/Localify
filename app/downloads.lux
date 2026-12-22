@@ -89,6 +89,9 @@ fn void asegurar_descarga(string track_id, string prioridad):
         values(?, 'queued', ?, ?, unixepoch())
         on conflict(track_id) do update set
             priority = case when excluded.priority = 'immediate' then 'immediate' else download_jobs.priority end,
+            -- pedirla a mano (o que le toque sonar) es reintentar
+            state = case when excluded.priority = 'immediate' and download_jobs.state = 'failed' then 'queued' else download_jobs.state end,
+            attempts = case when excluded.priority = 'immediate' and download_jobs.state = 'failed' then 0 else download_jobs.attempts end,
             updated_at = unixepoch()
         """, track_id, prioridad, video == "" ? null : video)
     state.set("dl_activos", "1")   # despierta al tick y a la foto
@@ -169,7 +172,7 @@ fn void promover_cola():
                 break
             # Serverify: primero el servidor común (si hay y la tiene); dlh="srv"
             # marca el trabajo como vivo para el control de zombis mientras baja
-            if srv_activo():
+            if srv_activo() and state.get("vid_elegido:" + tid, "") == "":
                 int tocado = await sqlite.exec("update download_jobs set state = 'downloading', started_at = unixepoch(), updated_at = unixepoch() where track_id = ? and state = 'queued'", tid)
                 if tocado == 1:
                     # La descarga del servidor (hasta 120 s) NO corre aquí, en el tick de 1 s:
@@ -481,10 +484,20 @@ fn void descargar_tick(string tid):
     if len(v) > 0:
         video_id = jstr(v[0]["video_id"], "")
 
-    bool error_proveedor = motivo.contains("Sign in to confirm") or motivo.contains("HTTP Error 403") or motivo.contains("unavailable")
-    if error_proveedor and video_id != "":
+    # "confirm you're not a bot" es contra este equipo, no contra el vídeo: ni se descarta ni sirve
+    # de nada insistir; hacen falta cookies (Ajustes > Descargas).
+    if motivo.contains("not a bot"):
+        await sqlite.exec("update download_jobs set state = 'failed', attempts = attempts + 1, last_error = 'download.bot_check', updated_at = unixepoch() where track_id = ?", tid)
+        os.remove_file(destino)
+        return
+
+    bool error_proveedor = motivo.contains("Sign in to confirm") or motivo.contains("unavailable")
+    if error_proveedor and video_id != "" and intentos + 1 < 5:
         # el vídeo no sirve: rechazarlo y volver a emparejar con otro
-        await sqlite.exec("update youtube_matches set rejected = 1 where track_id = ? and video_id = ?", tid, video_id)
+        # (con insert: el vídeo propio de una pista de YouTube no tiene fila, y se volvía a elegir)
+        await sqlite.exec("""
+            insert into youtube_matches(id, track_id, video_id, rejected) values(?, ?, ?, 1)
+            on conflict(track_id, video_id) do update set rejected = 1""", nuevo_id(), tid, video_id)
         await sqlite.exec("update download_jobs set state = 'queued', video_id = null, attempts = attempts + 1, last_error = 'download.provider_rejected', updated_at = unixepoch() where track_id = ?", tid)
         os.remove_file(destino)
         return
@@ -718,6 +731,7 @@ fn void finalizar(string tid):
             dif = 0 - dif
         if dif > 2000:
             os.remove_file(destino_abs)
+            os.remove_file(origen)
             await sqlite.exec("update download_jobs set state = 'failed', last_error = 'verify.duration_mismatch', updated_at = unixepoch() where track_id = ?", tid)
             return
 
@@ -730,7 +744,7 @@ fn void finalizar(string tid):
         values(?, ?, ?, ?, ?, ?, 'youtube', ?, unixepoch())
         on conflict(track_id) do update set rel_path = excluded.rel_path, format = excluded.format,
             codec = excluded.codec, size_bytes = excluded.size_bytes, duration_ms = excluded.duration_ms,
-            youtube_id = excluded.youtube_id, verified_at = excluded.verified_at
+            youtube_id = excluded.youtube_id, verified_at = excluded.verified_at, gain_db = null
         """, tid, rel, ext_final, ext_final == "m4a" ? "aac" : ext_final, os.file_size(destino_abs), duracion_real_ms > 0 ? duracion_real_ms : null,
         seleccionar_youtube_id(tid))
     # una re-descarga en otro formato deja el audio viejo al lado: fuera
@@ -742,6 +756,8 @@ fn void finalizar(string tid):
     if state.get("srvdl:" + tid, "") != "":
         await sqlite.exec("update audio_files set srv_rev = ? where track_id = ?", int(state.get("srvrev:" + tid, "0")), tid)
         srv_bajar_portadas(tid)
+    state.remove("vid_elegido:" + tid)
+    original_olvidar(tid)
     escribir_meta_pista(tid)
     poner_portadas_carpeta(tid, true)
 
@@ -790,6 +806,9 @@ fn string shard_de(string id):
     return out.lower()
 
 fn string seleccionar_youtube_id(string tid):
+    string elegido = state.get("vid_elegido:" + tid, "")
+    if elegido != "":
+        return elegido
     if es_video_id(tid):
         return tid
     List<Json> m = await sqlite.query("select video_id from youtube_matches where track_id = ? order by score desc limit 1", tid)
@@ -823,6 +842,55 @@ fn Json? ffprobe_info(string ruta):
     if jint(r["status"], 1) != 0:
         return null
     return parse_json(jstr(r["stdout"], ""))
+
+# ─── La vista Descargas ──────────────────────────────────────────────────────
+
+# Lo que está en marcha y lo que falló, con el motivo.
+fn List<Json> cmd_descargas():
+    List<Json> f = await sqlite.query("""
+        select j.track_id, j.state, j.bytes_done, j.bytes_total, j.last_error, j.attempts,
+               t.title, t.artist_display, t.duration_ms
+        from download_jobs j join tracks t on t.id = j.track_id
+        order by j.state = 'failed', j.state = 'queued', j.priority, j.updated_at limit 500""")
+    List<Json> out = []
+    for int i in range(0, len(f)):
+        out.add({ "trackId": f[i]["track_id"], "state": f[i]["state"], "title": f[i]["title"],
+                  "artist": f[i]["artist_display"], "durationMs": f[i]["duration_ms"],
+                  "bytesDone": jint(f[i]["bytes_done"], 0), "bytesTotal": jint(f[i]["bytes_total"], 0),
+                  "attempts": jint(f[i]["attempts"], 0), "lastError": jstr(f[i]["last_error"], "") })
+    return out
+
+# Quita el trabajo de descarga de una pista y mata su proceso si lo hay.
+fn void cancelar_trabajo(string tid):
+    string hval = state.get("dlh:" + tid, "")
+    if hval != "" and hval != "srv":
+        int h = int(hval)
+        proc.kill(h)
+        await proc.wait(h, 5000)
+        proc.close(h)
+    List<string> claves = ["dlh:", "dlp:", "dlout:", "dmp:", "dmi:", "dlm:", "srv_pend:", "vid_elegido:"]
+    for int i in range(0, len(claves)):
+        state.remove(claves[i] + tid)
+    await sqlite.exec("delete from download_jobs where track_id = ?", tid)
+
+# El usuario elige el vídeo a mano: se baja ese, sin emparejar. Su duración pasa a ser la de la
+# pista (si no, la verificación del final lo rechazaría).
+fn Json? cmd_elegir_video(Json args):
+    string tid = arg_str(args, "trackId", "")
+    string vid = arg_str(args, "videoId", "")
+    int dur = jint(jget(args, "durationMs"), 0)
+    if tid == "" or not es_video_id(vid):
+        return error_api("INVALID", "error.invalid").status(400)
+    cancelar_trabajo(tid)
+    if dur > 0:
+        await sqlite.exec("update tracks set duration_ms = ? where id = ?", dur, tid)
+    state.set("vid_elegido:" + tid, vid)
+    await sqlite.exec("update youtube_matches set rejected = 0 where track_id = ? and video_id = ?", tid, vid)
+    await sqlite.exec("""
+        insert into download_jobs(track_id, state, priority, video_id, updated_at)
+        values(?, 'queued', 'immediate', ?, unixepoch())""", tid, vid)
+    state.set("dl_activos", "1")
+    return null
 
 # ─── El tick ─────────────────────────────────────────────────────────────────
 

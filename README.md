@@ -1,135 +1,108 @@
-# Lux Desktop — Localify
+# Localify
 
-**Localify**, el reproductor de música local (port de
-[Localify](https://github.com/), originalmente Rust + Tauri), construido
-sobre [Lux](vendor/lux): ventana nativa GTK3 + WebKitGTK, LuxScript en vez
-de Node, y un binario nativo único. El audio lo reproduce un **motor nativo**
-(miniaudio + ffmpeg, `src/audio_engine.cpp`) que el backend LuxScript manda
-por el módulo `audio`, la biblioteca vive en SQLite, y la resolución de
-canciones (YouTube Music + MusicBrainz + yt-dlp) está reescrita íntegramente
-en LuxScript.
+A local-first music player for Linux: search, play and keep your music on your own
+disk. It is built on [Lux](vendor/lux) — a native GTK3 + WebKitGTK window, a
+LuxScript backend and a single native binary. Audio is played by a **native engine**
+(miniaudio + ffmpeg, `src/audio_engine.cpp`), the library lives in SQLite, and songs
+are resolved with YouTube Music, MusicBrainz and yt-dlp.
 
-## Qué incluye el port
+## Features
 
-- **Biblioteca** catálogo con pistas/álbumes/artistas/favoritos/historial y
-  estadísticas (`app/library.lux`, esquema en `app/db.lux`, adaptado de las
-  migraciones V1-V8 del original).
-- **Reproducción completa** — cola doble estilo Spotify (cola de usuario con
-  prioridad absoluta + cola de contexto), aleatorio con permutación estable
-  y semilla persistida, repetición off/cola/pista, regla de 3 s del botón
-  "anterior", sesión restaurada al arrancar (`app/queue.lux`,
-  `app/player.lux`). El backend es el único dueño del reproductor
-  (`app/motor.lux`): aplica el estado al motor de audio y reacciona a sus
-  avisos (relevo gapless/crossfade, fin de pista).
-- **Resolución de canciones** — cliente InnerTube de YouTube Music
-  (`app/ytmusic.lux`), MusicBrainz (`app/musicbrainz.lux`), el scorer
-  completo del emparejador (Jaro-Winkler, factor de duración multiplicativo,
-  vocabulario de versiones con la excepción central: un término que la pista
-  pide anula la penalización) en `app/text.lux` + `app/scoring.lux`.
-- **Descargas** — yt-dlp como proceso de larga duración vía el módulo `proc`
-  (handles persistentes entre peticiones), máquina de estados que avanza por
-  ticks, plan de consultas por orden de fiabilidad, reintentos con backoff,
-  rechazo de vídeos fallidos, verificación de duración con ffprobe y
-  remux+etiquetas con ffmpeg en un solo pase (`app/downloads.lux`).
-- **Playlists** — CRUD, reordenado, importación de listas públicas de
-  YouTube Music y de Spotify (página embed, sin credenciales)
-  (`app/playlists.lux`).
-- **Letras** vía LRCLIB con caché positiva y negativa (`app/lyrics.lux`).
-- **Frontend** — SPA vanilla ES modules en `app/public/src/` + `app/templates/`,
-  tema oscuro heredado de los tokens del original. La capa IPC es `fetch`
-  contra `/api/invoke` para las órdenes y **SSE** (`/api/events/stream`) para
-  los eventos: el backend empuja una foto de su estado cuando cambia.
+- **Library** — songs, albums, artists, liked songs, playlists, listening history and
+  statistics, with one folder per song.
+- **Playback** — a user queue on top of the context queue, shuffle, repeat, gapless,
+  crossfade, 10-band equalizer, sleep timer and optional volume levelling
+  (EBU R128, -14 LUFS, off by default; files are never changed). Songs that cannot be
+  played are skipped.
+- **Downloads** — a view with what is in progress and what failed, why it failed, and
+  how to fix it: retry or choose another video.
+- **Audio editor** — *simple* mode: drag the start, the end and the fades, trim
+  silence, level the volume or make a ringtone. *Advanced* mode: cut, copy, paste,
+  split, silence and effects on a selection. The original audio is kept and can be
+  restored.
+- **Trash** — deleted songs and downloads can be restored for 7 days
+  (*Settings › Storage*).
+- **Playlists** — sorting, export, and import of public YouTube Music and Spotify lists.
+- **Lyrics** from LRCLIB.
+- **Languages** — English, Spanish, Italian, French and German.
+- **Personal server** (optional) — syncs your library and playback between your devices.
 
-## Cómo está montado el audio
+## Requirements
 
-Como en el original (`crates/localify-audio`), el audio no pasa por el
-WebView: el camino de audio de WebKitGTK (GStreamer) fallaba con salidas
-Bluetooth y obligaba a medio frontend a existir solo para sincronizar dos
-dueños del estado.
+- `libgtk-3-dev` and `libwebkit2gtk-4.1-dev` (or `-4.0-dev`) to build.
+- **ffmpeg** in the PATH: it decodes everything that is played.
+- **yt-dlp** in the PATH to download songs.
+- **ffprobe** to verify downloads and measure edited audio (it comes with ffmpeg).
+- If YouTube asks for verification, set up cookies in *Settings › Downloads*.
 
-- **Motor** (`src/audio_engine.cpp`): ffmpeg decodifica a PCM f32 por una
-  tubería a un anillo SPSC de 4 s por voz; el hilo de audio mezcla dos voces
-  (gapless, crossfade equal-power), aplica un ecualizador de 10 bandas y
-  volumen (v³), y lee solo atómicos y anillos: no asigna, no toma locks, no
-  hace I/O. La posición es la que se oye. El motor **no conoce la cola**: el
-  backend le da la pista actual (`audio.load`) y la siguiente
-  (`audio.preload`), y recibe avisos (`handoff` / `ended` / `error`).
-- **Salida**: miniaudio sobre PulseAudio/PipeWire o ALSA; la salida se elige
-  en Ajustes por nombre (`audio.devices`, `audio.set_device`).
-- **Tareas de fondo** (`app/events.lux`, bloques `every` de Lux): el tick del
-  reproductor (200 ms), las descargas (1 s) y la búsqueda remota. No dependen
-  de que la ventana esté a la vista.
-- **Migraciones** versionadas (`settings.schema_version`) en `on start:`.
+## Build and run
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+./build/localify                        # packaged: app/ is embedded in the binary
+(cd app && ../build/vendor/lux/lux .)   # dev: reads app/ from disk, hot-reloads on save
+```
+
+## Where the data lives
+
+Everything is under `$XDG_DATA_HOME/lux-desktop/localify/` (usually
+`~/.local/share/lux-desktop/localify/`). The packaged binary extracts its resources
+there on every start; the database is `data/localify.db`. Music goes to the library
+folder, `~/Music/Localify` by default, which can be changed in Settings. In dev mode the
+database is in `app/data/`, which git ignores and the build never embeds.
+
+## How it works
+
+- **Audio engine** (`src/audio_engine.cpp`): ffmpeg decodes to f32 PCM through a pipe
+  into a ring buffer per voice; the audio thread mixes two voices and applies gain,
+  equalizer and volume without allocating, locking or doing I/O. The engine does not
+  know the queue: the backend gives it the current song (`audio.load`) and the next one
+  (`audio.preload`) and receives events (`handoff`, `ended`, `error`).
+- **Backend** (`app/*.lux`): the only owner of the player state. `queue.lux` holds the
+  queue, `motor.lux` drives the engine, `downloads.lux` runs yt-dlp, `scoring.lux`
+  matches videos to songs, `volumen.lux` measures loudness, `papelera.lux` is the trash
+  and `editor.lux` saves edited audio.
+- **Frontend** (`app/public/src/`): plain ES modules with no bundler. Commands go to
+  `/api/invoke` with `fetch`; events arrive over SSE (`/api/events/stream`). Texts are in
+  `i18n/<language>.js`, and all the files must have the same keys.
 
 ## Tests
 
 ```bash
 cmake --build build --target audio_engine_test app-headless
-./build/audio_engine_test          # el mezclador sin tarjeta de sonido (render() a mano)
-python3 tests/e2e_audio.py         # backend + motor + SSE, sin ventana ni sonido
-ctest --test-dir build             # las dos
+ctest --test-dir build -j4       # everything below
+./build/audio_engine_test        # the mixer, without a sound card
+python3 tests/e2e_audio.py       # backend + engine + SSE
+python3 tests/regresiones.py     # queue, library, trash, editor, volume, downloads
+node tests/editor-modelo.mjs     # the editor's audio model
+node tests/i18n.mjs              # every language has every text
+node tests/ui.mjs                # the interface in headless Chromium (CHROME=/path)
 ```
 
-`app-headless <dir-de-la-app> [puerto]` levanta el servidor y el motor sin
-ventana (con `LUX_AUDIO_NULL=1` no suena nada). `LUXDESKTOP_APP_DIR=<dir>
-./build/app-dev` arranca el modo dev contra otra copia de la app.
+They use temporary directories and make no sound. The `tests/*.sh` scripts cover
+playlists, covers and syncing. `app-headless <app-dir> [port]` starts the server and the
+engine without a window (`LUX_AUDIO_NULL=1` for no sound).
 
-## Requisitos
+## Serverify (optional personal server)
 
-- `libgtk-3-dev`, `libwebkit2gtk-4.1-dev` (o `-4.0-dev`) para compilar.
-- **ffmpeg** en el PATH: decodifica todo el audio que se reproduce.
-- **yt-dlp** en el PATH para descargar (obligatorio para el catálogo remoto).
-- **ffprobe** para verificar y etiquetar lo descargado (opcional: sin él el
-  audio se guarda tal cual).
-- Si YouTube pide verificación, configura cookies en Ajustes.
-
-## Dónde viven los datos
-
-Todo bajo `$XDG_DATA_HOME/lux-desktop/localify/` (normalmente
-`~/.local/share/lux-desktop/localify/`): el binario empaquetado extrae ahí
-sus recursos en cada arranque (sobrescribiendo solo los de solo lectura) y
-trabaja desde ese directorio — la base de datos en `./data/localify.db`, el
-audio descargado en la carpeta de biblioteca (por defecto `~/Music/Localify`,
-configurable en Ajustes). En dev (`lux .` dentro de `app/`) el cwd es `app/` directamente y
-la base de datos queda en `app/data/` (ignorada por git y excluida de
-respack: los datos de runtime nunca van dentro del binario).
-
-## Build y ejecución
+Localify works offline and on its own. You can also link your devices to a server of your
+own: it syncs your library, playlists, liked songs, history, profile and playback, which
+runs on one device and is controlled from all of them. **The server never downloads
+anything**; the audio is uploaded by the devices. It is another Lux app
+([server/server.lux](server/server.lux)):
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
-./build/app        # empaquetado: respack incrusta app/ en el binario
-(cd app && ../build/vendor/lux/lux .)   # dev: lee app/ del disco, hot-reload al guardar
+cd server && JWT_SECRET=<long secret> ../build/vendor/lux/lux server.lux
 ```
 
-## Serverify (servidor común opcional)
-
-Localify sigue siendo local y offline. Opcionalmente puede conectarse a un
-servidor propio (pestaña **Social**: dirección, puerto, usuario y contraseña):
-
-- **Búsquedas y descargas** preguntan primero al servidor; si tiene la
-  canción, se descarga de ahí; si no, el flujo de siempre (YouTube Music +
-  yt-dlp). **yt-dlp nunca corre en el servidor**: las descargas las hace el
-  cliente, y lo que baja de YouTube lo aporta al servidor (se puede desactivar
-  en *Social → Mi perfil*).
-- **Usuarios, perfiles y playlists** como referencias (título, artista,
-  duración): pública/privada, colaborativa con otros usuarios, importable a la
-  biblioteca local. La música y las playlists reales siguen en cada equipo.
-
-El servidor es una app Lux más ([server/server.lux](server/server.lux), SQLite):
-
-```bash
-cd server && JWT_SECRET=<secreto largo> ../build/vendor/lux/lux server.lux --port 8787
-server/test.sh     # prueba extremo a extremo de la API
-```
-
-Datos en `server/data/` (BD + audio). Sin TLS: ponlo detrás de un proxy si sale
-de tu red.
+It listens on port 8787 and prints the linking code in its log on start
+(`SERVERIFY_CODE` sets a fixed one, `SERVERIFY_HOST` limits the interface). Data is stored
+in `server/data/`. There is no TLS: put it behind a proxy if it leaves your network.
 
 ---
 
-# Documentación del esqueleto (Lux Desktop)
+# The Lux Desktop skeleton
 
 An Electron/Tauri equivalent built on [Lux](vendor/lux) — a native GTK3 +
 WebKitGTK window instead of a bundled Chromium, LuxScript instead of Node,
@@ -160,7 +133,7 @@ happens inside `app/`.
 2. **Build**: `cmake --build build`. At build time, `respack`
    (`tools/respack/`) embeds `app/`'s whole contents into the binary as byte
    arrays — no external files, no assets folder to keep next to it.
-3. **Run `./build/app`.** At startup it extracts its own embedded files into
+3. **Run `./build/localify`.** At startup it extracts its own embedded files into
    a throwaway temp directory, compiles them through Lux's own compiler
    (`lux_script::compile`, the exact same one `lux` itself uses), starts an
    HTTP server bound to `127.0.0.1` on a random free port — nothing outside
@@ -227,14 +200,14 @@ needs (llhttp) is vendored inside `vendor/lux/third_party/`.
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
-./build/app        # the packaged binary -- respack embeds a snapshot of app/
+./build/localify        # the packaged binary -- respack embeds a snapshot of app/
 (cd app && ../build/vendor/lux/lux .)   # dev mode -- reads app/ live, hot-reloads on save
 ```
 
 ## Installing it as a real app
 
 ```bash
-./build/app --install-desktop
+./build/localify --install-desktop
 ```
 
 Writes a `.desktop` launcher into `~/.local/share/applications/` (and the
@@ -256,10 +229,8 @@ default, not something the window snaps back to on every run.
 
 ## Dev mode
 
-`app-dev` ya no existe (usaba una API de `lux::App` que Lux dev eliminó). Para
-trabajar sin recompilar: `cd app && ../build/vendor/lux/lux . --port 8787`
-sirve la app con recarga en caliente (sin ventana nativa; abre
-`http://127.0.0.1:8787`).
+`cd app && ../build/vendor/lux/lux . --port 8787` serves the app with hot reload and no
+native window; open `http://127.0.0.1:8787`.
 
 ## What this is not (yet)
 

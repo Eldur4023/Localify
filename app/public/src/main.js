@@ -7,7 +7,7 @@
 * fuera del router (desmontarla cortaría la música) y la lateral para no pedir las
 * playlists en cada navegación.
 */
-import { iniciar } from "./ipc/events.js";
+import { alRecibirTipo, iniciar } from "./ipc/events.js";
 import { arrancarAudioWeb } from "./shell/web-audio.js";
 import { crearRouter } from "./router.js";
 import { mountAnchoLateral } from "./shell/ancho-lateral.js";
@@ -27,6 +27,8 @@ import { mountPlaylistView } from "./views/playlist.js";
 import { mountSearchView } from "./views/search.js";
 import { alCambiarIdioma, t } from "./i18n/index.js";
 import { instalarCapturaDeErrores, mostrarError } from "./ui/error-overlay.js";
+import { confirmar } from "./ui/dialogo.js";
+import { avisar } from "./ui/aviso.js";
 import { vigilarActualizaciones } from "./ui/actualizacion.js";
 /**
 * Quita el menú contextual del navegador donde no hay uno propio.
@@ -91,7 +93,8 @@ function perezosa(cargar) {
 		return { destroy() {
 			muerta = true;
 			vista?.destroy();
-		} };
+		},
+		get sucio() { return vista?.sucio === true; } };
 	};
 }
 function main() {
@@ -127,8 +130,11 @@ function main() {
 		artist: (c, r) => mountArtistView(c, r),
 		profile: perezosa(() => import("./views/perfil.js").then((m) => m.mountPerfilView)),
 		settings: perezosa(() => import("./views/settings.js").then((m) => m.mountSettingsView)),
-		editor: perezosa(() => import("./views/editor.js").then((m) => m.mountEditorView))
-	}, "home");
+		editor: perezosa(() => import("./views/editor.js").then((m) => m.mountEditorView)),
+		downloads: perezosa(() => import("./views/descargas.js").then((m) => m.mountDescargasView))
+	}, "home", () => confirmar(t("editor.leave"), t("editor.leave_do"), t("editor.leave_confirm")));
+	// Una canción que no se pudo reproducir se salta: que se sepa por qué ha cambiado.
+	alRecibirTipo("trackSkipped", (e) => avisar(t("player.skipped", { title: e.title })));
 	const sidebar = mountSidebar(barraLateral, router);
 	const topbar = mountTopBar(barraSuperior, router);
 	const tabs = mountTabs(armazon, router);
@@ -165,6 +171,7 @@ function main() {
 			case "search": return t("search.title");
 			case "settings": return t("settings.title");
 			case "profile": return t("nav.profile");
+			case "downloads": return t("downloads.title");
 			case "editor": return t("editor.title");
 			case "album": return t("album.title");
 			case "artist": return t("artist.title");

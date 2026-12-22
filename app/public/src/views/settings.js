@@ -1,6 +1,6 @@
-import { library, settings as api, stats as statsApi } from "../ipc/client.js";
+import { library, settings as api, stats as statsApi, trash } from "../ipc/client.js";
 import { alRecibir } from "../ipc/events.js";
-import { alCambiarIdioma, cambiarIdioma, t } from "../i18n/index.js";
+import { alCambiarIdioma, cambiarIdioma, idioma, IDIOMAS, t } from "../i18n/index.js";
 import { conEspera } from "../ui/cards.js";
 import { confirmar } from "../ui/dialogo.js";
 import { mountEqualizer } from "../ui/equalizer.js";
@@ -57,6 +57,7 @@ function audioEnviable(s) {
 	return {
 		crossfadeMs: s.audio.crossfadeMs,
 		gapless: s.audio.gapless,
+		normalize: s.audio.normalize === true,
 		eqProfile: { ...s.audio.eqProfile },
 		outputDeviceId: s.audio.outputDeviceId
 	};
@@ -397,13 +398,7 @@ export function mountSettingsView(contenedor) {
 		// General
 		if (pestañaActiva === "general") {
 			const { el: bloque, cuerpo } = seccion(t("settings.tab_general"));
-			cuerpo.append(campo(t("settings.language"), selector([{
-				valor: "es",
-				texto: t("settings.language.es")
-			}, {
-				valor: "en",
-				texto: t("settings.language.en")
-			}], s.language, (v) => {
+			cuerpo.append(campo(t("settings.language"), selector(Object.entries(IDIOMAS).map(([valor, texto]) => ({ valor, texto })), idioma(), (v) => {
 				// El idioma se cambia en la interfaz de inmediato y se persiste
 				// después: esperar a la respuesta dejaría la pantalla en el
 				// idioma viejo durante el viaje de ida y vuelta.
@@ -454,6 +449,11 @@ export function mountSettingsView(contenedor) {
 			};
 			const textoFundido = (v) => v === 0 ? t("settings.crossfade_off") : `${(v / 1e3).toFixed(1)} s`;
 			cuerpo.append(campo(t("settings.crossfade"), deslizador(0, 12e3, 500, s.audio.crossfadeMs, alSoltarFundido, textoFundido)));
+			// En el móvil no hay motor nativo que aplique la ganancia.
+			if (!globalThis.AndroidBridge) {
+				cuerpo.append(campo(t("settings.normalize"), interruptor(s.audio.normalize === true, (v) => guardarAudio({ normalize: v }))),
+					nodo("p", "ajustes__ayuda", t("settings.normalize_help")));
+			}
 			const elegirPerfil = selector(perfiles.map((p) => ({
 				valor: p.id,
 				texto: nombrePerfil(p)
@@ -762,9 +762,43 @@ export function mountSettingsView(contenedor) {
 			// el rojo se convierte en "el botón de al lado" y se pulsa por inercia.
 			const peligro = nodo("div", "ajustes__acciones ajustes__acciones--peligro");
 			peligro.append(vaciar);
+			const irAFallidas = nodo("a", "boton boton--sutil", t("downloads.title"));
+			irAFallidas.href = "#/downloads";
+			acciones.append(irAFallidas);
 			cuerpo.append(acciones, uso, fallidas, peligro);
 			panel.append(bloque);
+			void pintarPapelera(panel);
 		}
+	}
+	/** Lo borrado en los últimos 7 días: recuperarlo, o vaciarla ya. Nada si está vacía. */
+	async function pintarPapelera(panel) {
+		const filas = await trash.list().catch(() => []);
+		if (!filas.length || !panel.isConnected) return;
+		const { el: bloque, cuerpo } = seccion(t("trash.title"));
+		const repintar = () => { bloque.remove(); void pintarPapelera(panel); };
+		cuerpo.append(nodo("p", "ajustes__ayuda", t("trash.help", { size: tamano(filas.reduce((n, f) => n + f.bytes, 0)) })));
+		const lista = nodo("ul", "descargas__lista");
+		for (const f of filas) {
+			const li = nodo("li", "descargas__fila");
+			const textos = nodo("div", "descargas__textos");
+			textos.append(nodo("div", "descargas__nombre", f.title), nodo("div", "descargas__artista", f.artist));
+			const b = nodo("button", "boton boton--sutil", t("trash.restore"));
+			b.type = "button";
+			b.addEventListener("click", () => void trash.restore(f.id).then(repintar).catch(() => mostrarError(t("trash.restore_failed"), "")));
+			li.append(textos, b);
+			lista.append(li);
+		}
+		const vaciar = nodo("button", "boton boton--peligro", t("trash.empty"));
+		vaciar.type = "button";
+		vaciar.addEventListener("click", () => void (async () => {
+			if (!await confirmar(t("trash.empty"), t("menu.delete_track_do"), t("trash.empty_confirm"))) return;
+			await trash.empty();
+			repintar();
+		})());
+		const acciones = nodo("div", "ajustes__acciones ajustes__acciones--peligro");
+		acciones.append(vaciar);
+		cuerpo.append(lista, acciones);
+		panel.append(bloque);
 	}
 	/**
 	* Fila de un ranking (canción o artista más escuchado): puesto, nombre y un

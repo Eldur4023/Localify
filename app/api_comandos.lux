@@ -13,6 +13,10 @@ fn int limite_pagina(Json args):
 
 fn int offset_pagina(Json args):
     Json pagina = jget(args, "page")
+    # el cursor de la biblioteca es el desplazamiento de la página siguiente
+    string cursor = jstr(jget(pagina, "cursor"), "")
+    if cursor != "":
+        return int_pode(cursor)
     return jint(jget(pagina, "offset"), 0)
 
 # orden_desde_str: los criterios del original.
@@ -104,7 +108,10 @@ fn Json cmd_library_tracks(Json args):
         filas = await sqlite.query(consulta, p0, p1, p2, p3, p4)
     string sql_total = "select count(*) as n from tracks t where " + en_biblioteca_sql("t")
     List<Json> total = await sqlite.query(sql_total)
-    return { "items": track_rows_de(filas), "total": jint(total[0]["n"], 0), "nextCursor": null }
+    string? cursor = null
+    if len(filas) == limite_pagina(args):
+        cursor = str(offset_pagina(args) + len(filas))
+    return { "items": track_rows_de(filas), "total": jint(total[0]["n"], 0), "nextCursor": cursor }
 
 fn Json cmd_library_stats():
     string sql_pistas = "select count(*) as n, coalesce(sum(duration_ms), 0) as ms from tracks t where " + en_biblioteca_sql("t")
@@ -133,6 +140,8 @@ fn int cmd_rescan():
     List<string>? artistas = os.list_dir(raiz)
     if artistas != null:
         for int a in range(0, len(artistas)):
+            if artistas[a].starts_with("."):
+                continue   # .tmp y .trash
             List<string>? titulos = os.list_dir(os.path_join(raiz, artistas[a]))
             if titulos == null:
                 continue

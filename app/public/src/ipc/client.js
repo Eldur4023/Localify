@@ -73,6 +73,8 @@ export const player = {
 	},
 	setVolume: (volume) => invoke("player_set_volume", { volume }),
 	setRepeat: (mode) => invoke("player_set_repeat", { mode }),
+	/** Parar sola: `mode` "track" (al acabar la canción), "minutes" u "off". */
+	setSleep: (mode, minutes = 0) => invoke("sleep_set", { mode, minutes }),
 	setShuffle: (enabled) => invoke("player_set_shuffle", { enabled }),
 	/** Estado completo. Es el comando de resincronización tras perder eventos. */
 	getState: () => invoke("player_get_state"),
@@ -110,7 +112,7 @@ export const library = {
 	* Borra el audio descargado de una pista.
 	*
 	* La pista no desaparece: sigue en sus playlists y en favoritos, y se vuelve
-	* a bajar al reproducirla. Es la marcha atrás de una descarga mala.
+	* a bajar al reproducirla (salvo las propias). Devuelve `{ trashId }`: "" si no se pudo.
 	*/
 	deleteDownload: (trackId) => invoke("library_delete_download", { trackId }),
 	/** Borra todo el audio descargado. Devuelve cuántas pistas. */
@@ -170,8 +172,7 @@ export const library = {
 	}),
 	/**
 	* Borra la pista del catálogo entero: playlists, favoritos e historial se
-	* van con ella. A diferencia de `deleteDownload`, no tiene marcha atrás
-	* fácil — pide confirmación antes de llamar a esto.
+	* van con ella. Devuelve `{ trashId }`, con el que se puede restaurar entera.
 	*/
 	deleteTrack: (trackId) => invoke("library_delete_track", { trackId }),
 	/** Vuelve una pista a "sin identificar". El audio no se toca. */
@@ -186,6 +187,19 @@ export const library = {
 		trackId,
 		candidate
 	})
+};
+export const downloads = {
+	/** En marcha y fallidas: `{ trackId, title, artist, state, bytesDone, bytesTotal, lastError }`. */
+	list: () => invoke("downloads_list"),
+	cancel: (trackId) => invoke("downloads_cancel", { trackId }),
+	/** Baja ese vídeo de YouTube para la canción, sin buscarle pareja. */
+	chooseVideo: (trackId, videoId, durationMs) => invoke("downloads_choose_video", { trackId, videoId, durationMs })
+};
+/** Lo borrado se puede recuperar durante 7 días. */
+export const trash = {
+	list: () => invoke("trash_list"),
+	restore: (id) => invoke("trash_restore", { id }),
+	empty: () => invoke("trash_empty")
 };
 export const search = {
 	/**

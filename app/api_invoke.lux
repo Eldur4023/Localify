@@ -225,6 +225,8 @@ fn Json contexto_desde_args(Json args, string track_id):
     # playlist ordenada por una columna: la cola sigue el orden que se ve
     if kind == "playlist" and jstr(cx["sort"], "") != "":
         return { "kind": kind, "id": jstr(cx["id"], ""), "sort": jstr(cx["sort"], "") }
+    if kind == "library":
+        return { "kind": kind, "sort": jstr(cx["sort"], "") }
     if kind == "album" or kind == "playlist" or kind == "artist":
         return { "kind": kind, "id": jstr(cx["id"], "") }
     if kind == "search":
@@ -258,7 +260,9 @@ fn List<string> pistas_de_contexto_dto(Json cx, string track_id):
         List<Json> f = await sqlite.query("select track_id as id from favorites order by added_at desc")
         return ids_de_filas(f)
     if kind == "library":
-        List<Json> f = await sqlite.query("select id from tracks order by added_at desc, id desc")
+        # lo mismo que enseña la vista Canciones, en su mismo orden
+        string consulta = "select t.id, (select count(*) from play_history h where h.track_id = t.id) as play_count from tracks t left join albums al on al.id = t.album_id where " + en_biblioteca_sql("t") + orden_dto(jstr(cx["sort"], ""))
+        List<Json> f = await sqlite.query(consulta)
         return ids_de_filas(f)
     if kind == "search" or kind == "recommendation":
         return arg_ids(cx, "trackIds")
@@ -362,30 +366,43 @@ fn Json despachar_base(string cmd, Json args):
         return "rescan-" + str(ahora())
     if cmd == "library_delete_download":
         string tid = arg_str(args, "trackId", "")
-        borrar_audio_pista(tid)
-        await sqlite.exec("delete from audio_files where track_id = ?", tid)
-        await sqlite.exec("delete from download_jobs where track_id = ?", tid)
+        cancelar_trabajo(tid)
+        return { "trashId": papelera_tirar(tid, false) }
+    if cmd == "trash_list":
+        return papelera_lista()
+    if cmd == "trash_restore":
+        return papelera_restaurar(arg_str(args, "id", "")) ? null : error_api("NOT_FOUND", "trash.restore_failed").status(400)
+    if cmd == "trash_empty":
+        return papelera_vaciar(0)
+    if cmd == "downloads_list":
+        return cmd_descargas()
+    if cmd == "downloads_cancel":
+        cancelar_trabajo(arg_str(args, "trackId", ""))
         tocar_biblioteca()
         return null
+    if cmd == "downloads_choose_video":
+        return cmd_elegir_video(args)
+    if cmd == "sleep_set":
+        dormir_poner(arg_str(args, "mode", ""), jint(jget(args, "minutes"), 0))
+        return estado_dto()
     if cmd == "library_wipe_downloads":
-        List<Json> n = await sqlite.query("select count(*) as n from audio_files")
-        List<Json> todas = await sqlite.query("select track_id from audio_files")
+        # las importadas y las creadas con el editor se quedan: no hay de dónde volver a bajarlas
+        List<Json> n = await sqlite.query("select count(*) as n from audio_files where source != 'imported'")
+        List<Json> todas = await sqlite.query("select track_id from audio_files where source != 'imported'")
         for int i in range(0, len(todas)):
+            original_olvidar(jstr(todas[i]["track_id"], ""))
             borrar_audio_pista(jstr(todas[i]["track_id"], ""))
-        await sqlite.exec("delete from audio_files")
+        await sqlite.exec("delete from audio_files where source != 'imported'")
         await sqlite.exec("delete from download_jobs")
         await sqlite.exec("delete from play_history")
         escucha_cerrar()
         marcar_estadisticas()
         await sqlite.exec("update player_state set track_id = null, position_ms = 0, status = 'stopped', revision = revision + 1 where id = 1")
-        string audio_dir = os.path_join(biblioteca_raiz(), "audio")
-        List<string>? entradas = os.list_dir(audio_dir)
-        if entradas != null:
-            for int i in range(0, len(entradas)):
-                os.remove_dir(os.path_join(audio_dir, entradas[i]), true)
         tocar_biblioteca()
         return jint(n[0]["n"], 0)
     if cmd == "library_retry_failed":
+        # reintentar también da otra oportunidad a los vídeos descartados
+        await sqlite.exec("update youtube_matches set rejected = 0 where track_id in (select track_id from download_jobs where state = 'failed')")
         int tocado = await sqlite.exec("update download_jobs set state = 'queued', attempts = 0, last_error = null, updated_at = unixepoch() where state = 'failed'")
         state.set("dl_activos", "1")
         return tocado
@@ -395,7 +412,7 @@ fn Json despachar_base(string cmd, Json args):
         string tid = arg_str(args, "trackId", "")
         if tid == "":
             return error_api("INVALID", "error.invalid").status(400)
-        await sqlite.exec("update download_jobs set state = 'queued', priority = 'immediate', attempts = 0, last_error = null, updated_at = unixepoch() where track_id = ? and state = 'failed'", tid)
+        await sqlite.exec("update youtube_matches set rejected = 0 where track_id = ?", tid)
         asegurar_descarga(tid, "immediate")
         return null
     if cmd == "album_detail":
@@ -404,11 +421,9 @@ fn Json despachar_base(string cmd, Json args):
         return await cmd_artist_detail(arg_str(args, "artistId", ""))
     if cmd == "library_delete_track":
         string tid = arg_str(args, "trackId", "")
-        borrar_audio_pista(tid)
+        cancelar_trabajo(tid)
         srv_baja(tid)
-        await sqlite.exec("delete from tracks where id = ?", tid)
-        tocar_biblioteca()
-        return null
+        return { "trashId": papelera_tirar(tid, true) }
     if cmd == "library_reset_metadata":
         string tid = arg_str(args, "trackId", "")
         await sqlite.exec("update tracks set metadata_locked = 0, metadata_at = null where id = ?", tid)

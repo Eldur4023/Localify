@@ -40,6 +40,11 @@ export function mountSidebar(contenedor, router) {
 			icono: "library"
 		},
 		{
+			ruta: "downloads",
+			clave: "downloads.title",
+			icono: "download"
+		},
+		{
 			ruta: "profile",
 			clave: "nav.profile",
 			icono: "user"

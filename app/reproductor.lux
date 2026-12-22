@@ -41,7 +41,8 @@ fn Json estado_dto_de(EstadoCola e):
         "shuffle": e.shuffle,
         "context": cx,
         "revision": e.revision,
-        "cue": e.cue
+        "cue": e.cue,
+        "sleep": state.get("dormir", "")
     }
 
 fn Json estado_dto():
@@ -183,6 +184,9 @@ fn Json reproductor_orden(string orden, Json args):
             return estado_dto()
         natural = true
         mutar_estado("avanzar", "natural", "", 0)
+        if state.get("dormir", "") == "track":
+            state.remove("dormir")
+            mutar_estado("pause", "", "", 0)
     elif orden == "previous":
         # Regla de los 3 s de Spotify: por encima, reinicia la actual.
         if posicion_viva(antes) > 3000:

@@ -95,6 +95,8 @@ struct Biquad {
 };
 
 // Filtro "peaking" del cookbook de RBJ: lo mismo que BiquadFilterNode.
+float db_to_gain(double db) { return db == 0.0 ? 1.0f : static_cast<float>(std::pow(10.0, db / 20.0)); }
+
 Biquad peaking(double hz, double q, double gain_db) {
     const double A  = std::pow(10.0, gain_db / 40.0);
     const double w0 = 2.0 * M_PI * hz / AudioEngine::kRate;
@@ -118,6 +120,7 @@ struct AudioEngine::Voice {
     uint64_t    start_frame = 0;       // donde cae el primer frame del anillo dentro de la pista
     uint64_t    duration_frames = 0;   // metadatos (0 = no se sabe)
     uint64_t    token = 0;
+    float       gain = 1.0f;           // ganancia de la pista, aplicada al decodificar
     bool        keep_listened = false; // un seek no reinicia lo escuchado
 
     std::vector<float>    buf;         // kCap * 2 floats
@@ -298,6 +301,10 @@ struct AudioEngine::Voice {
             const size_t first = std::min<uint64_t>(frames, kCap - idx);
             std::memcpy(&buf[idx * 2], tmp.data(), first * 8);
             if (first < frames) std::memcpy(&buf[0], tmp.data() + first * 8, (frames - first) * 8);
+            if (gain != 1.0f) {
+                for (size_t i = 0; i < first * 2; ++i) buf[idx * 2 + i] *= gain;
+                for (size_t i = 0; i < (frames - first) * 2; ++i) buf[i] *= gain;
+            }
             if (carry) std::memmove(tmp.data(), tmp.data() + frames * 8, carry);
             head.store(h + frames, std::memory_order_release);
         }
@@ -610,12 +617,13 @@ struct AudioEngine::Impl {
     }
 
     Voice* make_voice(const std::string& path, const std::string& id, uint64_t start_frame,
-                      uint64_t duration_frames) {
+                      uint64_t duration_frames, float gain) {
         auto v = std::make_unique<Voice>();
         v->path = path;
         v->track_id = id;
         v->start_frame = start_frame;
         v->duration_frames = duration_frames;
+        v->gain = gain;
         v->token = next_token++;
         v->start();
         names[v->token] = id;
@@ -689,14 +697,14 @@ std::vector<AudioDevice> AudioEngine::list_devices() {
 }
 
 bool AudioEngine::load(const std::string& path, const std::string& track_id,
-                       int start_ms, int duration_ms, bool play) {
+                       int start_ms, int duration_ms, bool play, double gain_db) {
     if (path.empty()) return false;
     Impl& s = *d_;
     std::lock_guard<std::mutex> lk(s.mu);
     s.reap();
     const uint64_t start = static_cast<uint64_t>(std::max(0, start_ms)) * kRate / 1000;
     const uint64_t dur   = static_cast<uint64_t>(std::max(0, duration_ms)) * kRate / 1000;
-    Voice* v = s.make_voice(path, track_id, start, dur);
+    Voice* v = s.make_voice(path, track_id, start, dur, db_to_gain(gain_db));
     s.discard(s.pending.exchange(v, std::memory_order_acq_rel));
     s.unload_req.store(false, std::memory_order_release);
     s.want_play.store(play, std::memory_order_release);
@@ -711,12 +719,12 @@ void AudioEngine::seek(int ms) {
     if (!base) base = s.cur.load(std::memory_order_acquire);
     if (!base) return;
     const uint64_t start = static_cast<uint64_t>(std::max(0, ms)) * kRate / 1000;
-    Voice* v = s.make_voice(base->path, base->track_id, start, base->duration_frames);
+    Voice* v = s.make_voice(base->path, base->track_id, start, base->duration_frames, base->gain);
     v->keep_listened = true;
     s.discard(s.pending.exchange(v, std::memory_order_acq_rel));
 }
 
-void AudioEngine::preload(const std::string& path, const std::string& track_id, int duration_ms) {
+void AudioEngine::preload(const std::string& path, const std::string& track_id, int duration_ms, double gain_db) {
     Impl& s = *d_;
     std::lock_guard<std::mutex> lk(s.mu);
     s.reap();
@@ -724,7 +732,7 @@ void AudioEngine::preload(const std::string& path, const std::string& track_id, 
     if (path.empty()) { s.discard(s.next.exchange(nullptr, std::memory_order_acq_rel)); return; }
     if (old && old->path == path && old->start_frame == 0) return;   // ya esta
     Voice* v = s.make_voice(path, track_id, 0,
-                            static_cast<uint64_t>(std::max(0, duration_ms)) * kRate / 1000);
+                            static_cast<uint64_t>(std::max(0, duration_ms)) * kRate / 1000, db_to_gain(gain_db));
     s.discard(s.next.exchange(v, std::memory_order_acq_rel));
 }
 

@@ -1,0 +1,53 @@
+# volumen.lux — El mismo volumen en todas las canciones (Ajustes > Audio, apagado por defecto).
+#
+# Cada canción con fichero local se mide una vez en segundo plano (EBU R128, filtro ebur128 de
+# ffmpeg) y se guarda la ganancia que la lleva a -14 LUFS (audio_files.gain_db). El fichero no se
+# toca: la ganancia la aplica el motor al decodificar (audio.load / audio.preload).
+
+fn double ganancia_de(string tid):
+    if state.get("normalizar", "0") != "1":
+        return 0.0
+    List<Json> f = await sqlite.query("select gain_db from audio_files where track_id = ?", tid)
+    return len(f) == 0 ? 0.0 : jdbl(f[0]["gain_db"], 0.0)
+
+# Último número que sigue a `marca` en la salida de ffmpeg ("I:  -9.3 LUFS"); 999 si no está.
+fn double numero_tras(string texto, string marca):
+    List<string> partes = texto.split(marca)
+    if len(partes) < 2:
+        return 999.0
+    string s = partes[len(partes) - 1].trim().split(" ")[0]
+    return jdbl(parse_json(s), 999.0)
+
+# De la salida de ebur128 a la ganancia: hasta -14 LUFS, sin que el pico pase de -1 dBFS.
+fn double ganancia_de_medida(string salida):
+    double lufs = numero_tras(salida, "I:")
+    double pico = numero_tras(salida, "Peak:")
+    if lufs > 100.0 or lufs < -69.0:
+        return 0.0   # silencio, o no se pudo medir
+    double g = -14.0 - lufs
+    if pico < 100.0 and g > -1.0 - pico:
+        g = -1.0 - pico
+    if g > 9.0:
+        g = 9.0
+    if g < -15.0:
+        g = -15.0
+    return g
+
+fn void volumen_tick():
+    if state.get("normalizar", "0") != "1" or en_movil() or not hay_binario("ffmpeg"):
+        return
+    # primero lo que suena; luego, lo último añadido
+    List<Json> f = await sqlite.query("""
+        select track_id, rel_path from audio_files where gain_db is null
+        order by track_id = (select track_id from player_state where id = 1) desc, created_at desc limit 1""")
+    if len(f) == 0:
+        return
+    string tid = jstr(f[0]["track_id"], "")
+    string rel = jstr(f[0]["rel_path"], "")
+    double g = 0.0
+    if os.is_file(ruta_audio_abs(rel)):
+        Json r = await os.run("ffmpeg", ["-hide_banner", "-nostats", "-nostdin", "-threads", "1", "-i", ruta_audio_abs(rel),
+                                         "-vn", "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"])
+        g = ganancia_de_medida(jstr(r["stderr"], ""))
+    # (rel_path: si mientras tanto cambió el audio, esta medida ya no vale)
+    await sqlite.exec("update audio_files set gain_db = ? where track_id = ? and rel_path = ?", g, tid, rel)

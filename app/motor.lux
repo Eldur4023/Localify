@@ -74,7 +74,7 @@ fn void motor_sincronizar(EstadoCola e):
             # La misma pista con otro cue: un salto (seek, o volver al principio).
             audio.seek(e.position_ms)
         else:
-            audio.load(ruta, e.track_id, e.position_ms, jint(datos["durationMs"], 0), e.status == "playing")
+            audio.load(ruta, e.track_id, e.position_ms, jint(datos["durationMs"], 0), e.status == "playing", ganancia_de(e.track_id))
         state.set("motor_clave", clave)
 
     if e.status == "playing":
@@ -98,7 +98,8 @@ fn void motor_eventos():
         log.info("motor de audio: " + tipo + " " + pista)
         if tipo == "error":
             log.error("motor de audio: no se pudo reproducir " + pista)
-            reproductor_orden("pause", {})
+            if pista == antes.track_id:
+                saltar_por_fallo(pista)
             continue
         # En `handoff`, `trackId` es la que ENTRA; en `ended`, la que acabó.
         reproductor_orden("ended", {
@@ -107,6 +108,45 @@ fn void motor_eventos():
             "__entra": tipo == "handoff" ? pista : ""
         })
 
+# La pista no puede sonar: se pasa a la siguiente. Con 5 fallos en un minuto se para (disco
+# desmontado, ffmpeg roto...): recorrer la cola entera en silencio no ayuda a nadie.
+fn void saltar_por_fallo(string track_id):
+    List<Json> f = await sqlite.query("select title from tracks where id = ?", track_id)
+    state.set("aviso_salto", str(time.now()) + ":" + (len(f) > 0 ? jstr(f[0]["title"], "") : ""))
+    if state.incr("motor_fallos", 1, 60000) > 5:
+        reproductor_orden("pause", {})
+    else:
+        reproductor_orden("next", {})
+
+# Suena una pista sin fichero cuya descarga ya se dio por perdida: esperar no la va a traer.
+fn void motor_sin_fichero(EstadoCola e):
+    if e.status != "playing" or e.track_id == "" or state.get("motor_clave", "") != "" or sync_remoto():
+        return
+    List<Json> f = await sqlite.query("select 1 from download_jobs where track_id = ? and state = 'failed'", e.track_id)
+    if len(f) > 0:
+        saltar_por_fallo(e.track_id)
+
+# ─── Temporizador de apagado ─────────────────────────────────────────────────
+
+# state "dormir": "" (apagado), "track" (al acabar la canción) o el instante (ms) en que parar.
+fn void dormir_poner(string modo, int minutos):
+    if modo == "track":
+        state.set("dormir", "track")
+        # nada precargado: el relevo sin huecos haría sonar un instante la siguiente
+        if not en_movil():
+            audio.preload("", "", 0)
+            state.set("prever_clave", "")
+    elif modo == "minutes" and minutos > 0:
+        state.set("dormir", str(time.now() + minutos * 60000))
+    else:
+        state.remove("dormir")
+
+fn void dormir_tick():
+    string d = state.get("dormir", "")
+    if d != "" and d != "track" and time.now() >= int(d):
+        state.remove("dormir")
+        reproductor_orden("pause", {})
+
 # (e puede ser ligero: no se usan sus listas hasta tener que precargar.)
 # Precarga la siguiente pista cuando la actual está por acabar, para que el
 # relevo no tenga hueco. Solo dentro de la ventana final (cada pista precargada
@@ -114,7 +154,7 @@ fn void motor_eventos():
 fn void motor_prever(EstadoCola e):
     if en_movil():
         return
-    if e.track_id == "" or e.status != "playing":
+    if e.track_id == "" or e.status != "playing" or state.get("dormir", "") == "track":
         return
     Json st = audio.status()
     if jstr(st["trackId"], "") != e.track_id:
@@ -149,7 +189,7 @@ fn void motor_prever(EstadoCola e):
         asegurar_descarga(siguiente, "prefetch")
         state.set("prever_pendiente", str(time.now()))
         return
-    audio.preload(ruta, siguiente, jint(datos["durationMs"], 0))
+    audio.preload(ruta, siguiente, jint(datos["durationMs"], 0), ganancia_de(siguiente))
     state.set("prever_pendiente", "")
 
 # Cada ~5 s: la posición para restaurar la sesión y lo escuchado para las
@@ -185,6 +225,7 @@ fn void motor_aplicar_ajustes(bool con_salida):
         int xf = jint(jget(cfg, "crossfadeMs"), 0)
         audio.set_crossfade(xf)
         state.set("crossfade_ms", str(xf))
+        state.set("normalizar", jget(cfg, "normalize") == true ? "1" : "0")
         if con_salida:
             audio.set_device(jstr(jget(cfg, "outputDeviceId"), ""))
     audio.set_volume(leer_estado_ligero().volume)
@@ -192,6 +233,7 @@ fn void motor_aplicar_ajustes(bool con_salida):
 # ─── El tick de fondo ────────────────────────────────────────────────────────
 
 fn void motor_tick():
+    dormir_tick()
     # El móvil no tiene motor nativo ni integraciones (MPRIS/Discord): con una
     # foto por segundo basta. Las órdenes publican la suya al terminar
     # (reproductor.lux), así que la interfaz no espera a este tick.
@@ -205,6 +247,7 @@ fn void motor_tick():
     motor_eventos()
     EstadoCola e = leer_estado_ligero()
     motor_sincronizar(e)
+    motor_sin_fichero(e)
     motor_prever(e)
     motor_persistir(e)
     # MPRIS y Discord también se publican tras cada orden (reproductor.lux);

@@ -9,13 +9,20 @@ function analizar(fragmento) {
 		query: new URLSearchParams(consulta)
 	};
 }
-export function crearRouter(contenedor, rutas, porDefecto = "home") {
+/**
+* `confirmarSalida`: pregunta al dejar una vista con cambios sin guardar (`vista.sucio`).
+*/
+export function crearRouter(contenedor, rutas, porDefecto = "home", confirmarSalida = async () => true) {
 	// Pila propia: `indice` apunta a la entrada visible. Navegar recorta lo que
 	// hubiera delante, igual que en un navegador.
 	const pila = [];
 	let indice = -1;
 	let montada = null;
 	let navegandoNosotros = false;
+	/** Lo que está a la vista, para poder volver si se cancela la salida. */
+	let visible = null;
+	let volviendo = false;
+	let preguntando = false;
 	const oyentes = new Set();
 	function rutaActual() {
 		return analizar(globalThis.location.hash);
@@ -28,9 +35,34 @@ export function crearRouter(contenedor, rutas, porDefecto = "home") {
 		// coexisten un instante y las dos escuchan los mismos eventos.
 		montada?.destroy();
 		montada = montador(contenedor, ruta);
+		visible = { hash: globalThis.location.hash, pila: [...pila], indice };
 		for (const oyente of oyentes) oyente(ruta);
 	}
+	/** Monta la ruta actual; si la vista saliente tiene cambios sin guardar, pregunta antes. */
+	async function salirYMontar() {
+		if (!montada?.sucio) {
+			montar();
+			return;
+		}
+		if (preguntando) return;
+		preguntando = true;
+		const salir = await confirmarSalida();
+		preguntando = false;
+		if (salir) {
+			montar();
+			return;
+		}
+		pila.splice(0, pila.length, ...visible.pila);
+		indice = visible.indice;
+		if (globalThis.location.hash === visible.hash) return;
+		volviendo = true;
+		globalThis.location.hash = visible.hash;
+	}
 	function alCambiarFragmento() {
+		if (volviendo) {
+			volviendo = false;
+			return;
+		}
 		if (!navegandoNosotros) {
 			// El usuario editó la URL o usó los atajos del navegador: se trata como
 			// una navegación nueva.
@@ -39,7 +71,7 @@ export function crearRouter(contenedor, rutas, porDefecto = "home") {
 			indice = pila.length - 1;
 		}
 		navegandoNosotros = false;
-		montar();
+		void salirYMontar();
 	}
 	globalThis.addEventListener("hashchange", alCambiarFragmento);
 	function aplicar(destino) {
@@ -47,7 +79,7 @@ export function crearRouter(contenedor, rutas, porDefecto = "home") {
 		if (globalThis.location.hash === fragmento) {
 			// Mismo destino: no hay evento de cambio, así que se remonta a mano.
 			// Pulsar "Inicio" estando en Inicio debe refrescar, no quedarse quieto.
-			montar();
+			void salirYMontar();
 			return;
 		}
 		navegandoNosotros = true;

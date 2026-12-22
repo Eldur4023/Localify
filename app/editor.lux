@@ -23,8 +23,8 @@ fn string ext_editor(string formato):
     return ["opus", "m4a", "mp3", "flac", "wav", "ogg"].contains(formato) ? formato : "opus"
 
 # Recodifica `wav` a `destino` con sus etiquetas. Devuelve la duración en ms (0 si falló).
-fn int codificar_editor(string wav, string destino, string ext, string titulo, string artista, string album):
-    List<string> args = ["-v", "error", "-y", "-i", wav, "-vn", "-map_metadata", "-1"] + codec_editor(ext) + etiquetas_ffmpeg(titulo, artista, album, 0, "", "")
+fn int codificar_editor(string wav, string destino, string ext, string titulo, string artista, string album, int num, string fecha, string isrc):
+    List<string> args = ["-v", "error", "-y", "-i", wav, "-vn", "-map_metadata", "-1"] + codec_editor(ext) + etiquetas_ffmpeg(titulo, artista, album, num, fecha, isrc)
     args.add(destino)
     Json r = await os.run("ffmpeg", args)
     if jint(r["status"], 1) != 0 or not os.is_file(destino):
@@ -33,13 +33,73 @@ fn int codificar_editor(string wav, string destino, string ext, string titulo, s
     Json? info = ffprobe_info(destino)
     return info == null ? 0 : int(jdbl(jget(jget(info, "format"), "duration"), 0.0) * 1000.0)
 
+fn List<Json> pista_editor(string id):
+    List<Json> f = await sqlite.query("""
+        select t.title, t.artist_display, t.artist_norm, t.album_id, t.track_number, t.isrc,
+               coalesce(al.title, '') as album, coalesce(al.release_date, '') as fecha,
+               af.rel_path, af.format, af.duration_ms, ao.format as original, ao.duration_ms as original_ms
+        from tracks t join audio_files af on af.track_id = t.id left join albums al on al.id = t.album_id
+        left join audio_originals ao on ao.track_id = t.id
+        where t.id = ?""", id)
+    return f
+
+# El fichero `rel` es ahora el audio de la pista: base de datos, meta.json, reproductor y servidor.
+# `sid`: su id en el servidor, buscado ANTES de cambiar la duración (la identidad la incluye).
+fn void audio_sustituido(string id, string rel, string ext, int dur, Json f, string sid):
+    string ruta = ruta_audio_abs(rel)
+    await sqlite.exec("""update audio_files set rel_path = ?, format = ?, size_bytes = ?, duration_ms = ?, gain_db = null, verified_at = unixepoch()
+        where track_id = ?""", rel, ext, os.file_size(ruta), dur, id)
+    await sqlite.exec("update tracks set duration_ms = ?, metadata_locked = 1 where id = ?", dur, id)
+    escribir_meta_pista(id)
+    # la tenía cargada el reproductor: que la vuelva a abrir, desde el principio y en pausa
+    if leer_estado_ligero().track_id == id:
+        mutar_estado("pause", "", "", 0)
+        mutar_estado("seek", "", "", 0)
+        audio.stop()
+        state.set("motor_clave", "")
+    if sid != "" and ajuste("server_upload", "1") == "1":
+        if srv_poner(sid, ruta, ext, jstr(f["title"], ""), jstr(f["artist_display"], ""), jstr(f["album"], ""), dur, true, id):
+            state.set("srvid:" + id, sid, 600000)
+    tocar_biblioteca()
+
+# La pista tiene audio nuevo de otra procedencia: su "original" ya no lo es.
+fn void original_olvidar(string id):
+    List<Json> o = await sqlite.query("select format from audio_originals where track_id = ?", id)
+    if len(o) == 0:
+        return
+    string dir = carpeta_abs_de(id)
+    if dir != "":
+        os.remove_file(os.path_join(dir, "original." + jstr(o[0]["format"], "")))
+    await sqlite.exec("delete from audio_originals where track_id = ?", id)
+
+get endpoint("/api/editor/info/:id", string id):
+    List<Json> f = pista_editor(id)
+    if len(f) == 0:
+        return error_api("NOT_FOUND", "error.invalid").status(404)
+    return { "title": f[0]["title"], "artist": f[0]["artist_display"], "hasOriginal": jstr(f[0]["original"], "") != "" }
+
+# Vuelve al audio de antes de la primera edición.
+post endpoint("/api/editor/restore/:id", string id):
+    List<Json> f = pista_editor(id)
+    string ext = len(f) == 0 ? "" : jstr(f[0]["original"], "")
+    string dir_rel = carpeta_rel_de(id)
+    string original = os.path_join(biblioteca_raiz(), dir_rel, "original." + ext)
+    if ext == "" or dir_rel == "" or not os.is_file(original):
+        return error_api("NOT_FOUND", "editor.restore_failed").status(404)
+    string sid = srv_activo() ? srv_id_cache(id) : ""
+    string viejo = ruta_audio_abs(jstr(f[0]["rel_path"], ""))
+    string rel = dir_rel + "/audio." + ext
+    await os.move(original, ruta_audio_abs(rel))
+    if viejo != ruta_audio_abs(rel):
+        os.remove_file(viejo)
+    await sqlite.exec("delete from audio_originals where track_id = ?", id)
+    audio_sustituido(id, rel, ext, jint(f[0]["original_ms"], 0), f[0], sid)
+    return { "trackId": id }
+
 post endpoint("/api/editor/save/:id", string id, File audio, string mode = "new", string title = ""):
     if not hay_binario("ffmpeg"):
         return error_api("NO_FFMPEG", "editor.no_ffmpeg").status(400)
-    List<Json> f = await sqlite.query("""
-        select t.title, t.artist_display, t.artist_norm, t.album_id, coalesce(al.title, '') as album, af.rel_path, af.format
-        from tracks t join audio_files af on af.track_id = t.id left join albums al on al.id = t.album_id
-        where t.id = ?""", id)
+    List<Json> f = pista_editor(id)
     if len(f) == 0:
         return error_api("NOT_FOUND", "error.invalid").status(404)
     string artista = jstr(f[0]["artist_display"], "")
@@ -61,38 +121,46 @@ post endpoint("/api/editor/save/:id", string id, File audio, string mode = "new"
             dir_rel = carpeta_para_pista(id, artista, titulo)
         string dir = os.path_join(biblioteca_raiz(), dir_rel)
         os.make_dir(dir)
-        # el id en el servidor se busca ANTES de cambiar la duración (la identidad la incluye)
         string sid = srv_activo() ? srv_id_cache(id) : ""
         string tmp = os.path_join(dir, "edit-tmp." + ext)
-        int dur = codificar_editor(wav, tmp, ext, titulo, artista, album)
+        int dur = codificar_editor(wav, tmp, ext, titulo, artista, album, jint(f[0]["track_number"], 0), jstr(f[0]["fecha"], ""), jstr(f[0]["isrc"], ""))
         os.remove_file(wav)
         if dur <= 0:
+            os.remove_file(tmp)
             return error_api("ENCODE", "editor.save_failed").status(500)
         string viejo = ruta_audio_abs(jstr(f[0]["rel_path"], ""))
         string destino = os.path_join(dir, "audio." + ext)
+        # la primera edición guarda el audio de antes (para "Restaurar original"); las demás no
+        if jstr(f[0]["original"], "") == "":
+            string formato = jstr(f[0]["format"], "")
+            int dur_vieja = jint(f[0]["duration_ms"], 0)
+            if dur_vieja <= 0:
+                List<Json> d = await sqlite.query("select duration_ms from tracks where id = ?", id)
+                dur_vieja = jint(d[0]["duration_ms"], 1)
+            await os.move(viejo, os.path_join(dir, "original." + formato))
+            await sqlite.exec("insert into audio_originals(track_id, format, duration_ms) values(?, ?, ?)", id, formato, dur_vieja)
+        await os.move(tmp, destino)
         if viejo != destino:
             os.remove_file(viejo)
-        os.remove_file(destino)
-        await os.move(tmp, destino)
-        string rel = dir_rel + "/audio." + ext
-        await sqlite.exec("""update audio_files set rel_path = ?, format = ?, size_bytes = ?, duration_ms = ?, verified_at = unixepoch()
-            where track_id = ?""", rel, ext, os.file_size(destino), dur, id)
-        await sqlite.exec("update tracks set duration_ms = ?, metadata_locked = 1 where id = ?", dur, id)
-        escribir_meta_pista(id)
-        if sid != "" and ajuste("server_upload", "1") == "1":
-            if srv_poner(sid, destino, ext, titulo, artista, album, dur, true, id):
-                state.set("srvid:" + id, sid, 600000)
-        tocar_biblioteca()
+        audio_sustituido(id, dir_rel + "/audio." + ext, ext, dur, f[0], sid)
         return { "trackId": id, "durationMs": dur }
 
     # canción nueva: mismos datos, otro título, su propia carpeta y las portadas de la original
     string titulo = title.trim() == "" ? jstr(f[0]["title"], "") + " (edit)" : title.trim()
     string nid = "local_" + hash.sha256(id + "|" + str(time.now()) + "|" + hash.random_hex(4)).slice(0, 20)
+    # Mismo título y casi la misma duración que otra = duplicada (duplicados.lux), y una de las dos
+    # se borraría al arrancar: el título tiene que distinguirla.
+    int dur_wav = int(jdbl(jget(jget(ffprobe_info(wav), "format"), "duration"), 0.0) * 1000.0)
+    string base = titulo
+    int n = 1
+    while equivalente_local(normalizar(titulo), jstr(f[0]["artist_norm"], ""), dur_wav, nid, false) != "":
+        titulo = base + (n == 1 ? " (edit)" : " (edit " + str(n) + ")")
+        n = n + 1
     string dir_rel = carpeta_para_pista(nid, artista, titulo)
     string dir = os.path_join(biblioteca_raiz(), dir_rel)
     os.make_dir(dir)
     string destino = os.path_join(dir, "audio." + ext)
-    int dur = codificar_editor(wav, destino, ext, titulo, artista, album)
+    int dur = codificar_editor(wav, destino, ext, titulo, artista, album, 0, jstr(f[0]["fecha"], ""), "")
     os.remove_file(wav)
     if dur <= 0:
         os.remove_dir(dir, true)
@@ -117,7 +185,7 @@ post endpoint("/api/editor/save/:id", string id, File audio, string mode = "new"
     escribir_meta_pista(nid)
     srv_aportar(nid, titulo, artista, album)
     tocar_biblioteca()
-    return { "trackId": nid, "durationMs": dur }
+    return { "trackId": nid, "durationMs": dur, "title": titulo }
 
 # El audio de la canción en WAV (48 kHz) para el editor: así el WebView lo decodifica siempre,
 # sea cual sea el formato. Uno solo a la vez en .tmp (el anterior se borra).

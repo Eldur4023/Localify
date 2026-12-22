@@ -70,12 +70,13 @@ public:
 
     // ── Control (cualquier hilo no-RT) ─────────────────────────────────────
     // Sustituye lo que suena. start_ms = donde empezar; duration_ms = la de
-    // los metadatos (para el crossfade). Devuelve false si path esta vacio.
+    // los metadatos (para el crossfade); gain_db = ganancia propia de la pista
+    // (igualar el volumen). Devuelve false si path esta vacio.
     bool load(const std::string& path, const std::string& track_id,
-              int start_ms, int duration_ms, bool play);
+              int start_ms, int duration_ms, bool play, double gain_db = 0.0);
     // Lo que sonara al terminar la actual (gapless/crossfade). path vacio =
     // nada. Se decodifica ya, para que el relevo no tenga hueco.
-    void preload(const std::string& path, const std::string& track_id, int duration_ms);
+    void preload(const std::string& path, const std::string& track_id, int duration_ms, double gain_db = 0.0);
     void play();
     void pause();
     void stop();                 // descarga la pista actual

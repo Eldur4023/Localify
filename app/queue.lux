@@ -330,6 +330,7 @@ fn bool set_contexto(string context_json, List<string> pistas, string pista_inic
                 if pistas[i] == pista_inicial:
                     e.queue_index = i
                     break
+            anclar_actual(e)
         if guardar_estado(e):
             return true
     return false
@@ -342,14 +343,15 @@ fn string pista_en_orden(EstadoCola e, int k):
         return e.context_queue[e.play_order[k]]
     return e.context_queue[k]
 
-# Ancla la pista actual al inicio del recorrido rotando la permutación:
+# Ancla la pista actual (queue_index = su posición NATURAL) al inicio del recorrido, rotando
+# la permutación para que ninguna canción se quede fuera:
 # "anterior" tiene que funcionar tras reactivar shuffle (el bug documentado
 # del original que la rotación corrige).
 fn void anclar_actual(EstadoCola e):
     if len(e.play_order) != len(e.context_queue) or len(e.play_order) < 2:
         return
     e.ctx_sucio = true
-    int pos = e.play_order[e.queue_index]
+    int pos = e.play_order.index_of(e.queue_index)
     List<int> rotada = []
     for int i in range(0, len(e.play_order)):
         rotada.add(e.play_order[(pos + i) % len(e.play_order)])
@@ -412,7 +414,12 @@ fn bool cola_avanzar(EstadoCola e, bool natural):
     return true
 
 fn bool cola_retroceder(EstadoCola e):
-    # la actual vino de la cola de usuario: tirar del historial
+    # la actual vino de la cola de usuario: volver a la del contexto por la que se iba
+    if len(e.context_queue) > 0 and e.track_id != pista_en_orden(e, e.queue_index):
+        e.track_id = pista_en_orden(e, e.queue_index)
+        cuear(e, 0)
+        return true
+    # ...o, sin contexto, tirar del historial
     if len(e.user_queue) == 0 and len(e.history) > 0 and len(e.context_queue) == 0:
         e.track_id = e.history[len(e.history) - 1]
         e.history = e.history.slice(0, len(e.history) - 1)

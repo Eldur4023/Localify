@@ -48,6 +48,14 @@ every "1s":
 every "5s":
     franjas_migrar()
 
+# Ganancia de cada canción para igualar el volumen, de una en una (volumen.lux).
+every "3s":
+    volumen_tick()
+
+# La papelera se vacía sola a los 7 días (papelera.lux).
+every "1h":
+    papelera_vaciar(7 * 86400)
+
 # Lo que baja del servidor común (hasta 120 s de timeout) en su propio bloque: no frena el tick.
 every "1s":
     srv_descargas_tick()
@@ -141,6 +149,7 @@ fn Json construir_snapshot_de(EstadoCola e):
         "syncSeek": state.get("sync_seek", ""),
         "downloads": descargas_activas(),
         "remoteReady": ready,
+        "skipped": state.get("aviso_salto", ""),
         "estado": estado_dto_de(e)
     }
 

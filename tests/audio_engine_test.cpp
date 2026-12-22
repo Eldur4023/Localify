@@ -212,6 +212,17 @@ int main() {
         CHECK(std::abs(p - 0.5f * 0.125f) < 0.01f, "pico=%f esperado %f", p, 0.5f * 0.125f);
     }
 
+    TEST("ganancia por pista: -6 dB en A, 0 dB en la precargada B");
+    {
+        AudioEngine e;
+        e.set_volume(1.0);
+        e.load(a, "A", 0, 2000, true, -6.0206); settle(e); wait_adopted(e);
+        e.preload(b, "B", 2000, 0.0);
+        auto s = render_ms(e, 3000);
+        CHECK(std::abs(peak(s, 500, 1200) - 0.25f) < 0.02f, "A pico=%f esperado 0.25", peak(s, 500, 1200));
+        CHECK(std::abs(peak(s, 2400, 2900) - 0.5f) < 0.02f, "B pico=%f esperado 0.5", peak(s, 2400, 2900));
+    }
+
     TEST("ecualizador: +12 dB en 1 kHz multiplica por ~4");
     {
         AudioEngine e;

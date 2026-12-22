@@ -17,12 +17,13 @@ namespace {
 Value fn_audio_load(NativeCtx&, std::vector<Value>& a, std::string&) {
     auto& c = audio_control();
     return Value::boolean(c.load && c.load(a[0].as_str(), a[1].as_str(), static_cast<int>(a[2].as_int()),
-                                           static_cast<int>(a[3].as_int()), a[4].as_bool()));
+                                           static_cast<int>(a[3].as_int()), a[4].as_bool(),
+                                           a.size() > 5 ? a[5].as_float() : 0.0));
 }
 
 Value fn_audio_preload(NativeCtx&, std::vector<Value>& a, std::string&) {
     auto& c = audio_control();
-    if (c.preload) c.preload(a[0].as_str(), a[1].as_str(), static_cast<int>(a[2].as_int()));
+    if (c.preload) c.preload(a[0].as_str(), a[1].as_str(), static_cast<int>(a[2].as_int()), a.size() > 3 ? a[3].as_float() : 0.0);
     return Value::null();
 }
 
@@ -92,8 +93,8 @@ public:
 
     const std::vector<BuiltinModuleFn>& functions() const override {
         static const std::vector<BuiltinModuleFn> fns = {
-            {"load",          "ssiib>b", fn_audio_load},
-            {"preload",       "ssi",     fn_audio_preload},
+            {"load",          "ssiib|n>b", fn_audio_load},
+            {"preload",       "ssi|n",    fn_audio_preload},
             {"play",          "",        fn_audio_play},
             {"pause",         "",        fn_audio_pause},
             {"stop",          "",        fn_audio_stop},

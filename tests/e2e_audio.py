@@ -125,7 +125,7 @@ def main():
         for n, tid in enumerate(("AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD"), 1):
             db.execute("insert into tracks(id, title, title_norm, album_id, duration_ms, track_number, artist_display, artist_norm)"
                        " values(?, ?, ?, ?, ?, ?, 'Artista', 'artista')",
-                       (tid, "Pista " + tid[0], "pista", None if tid[0] == "D" else "alb", 6000 if tid[0] == "D" else 3000, n))
+                       (tid, "Pista " + tid[0], "pista " + tid[0].lower(), None if tid[0] == "D" else "alb", 6000 if tid[0] == "D" else 3000, n))
             db.execute("insert into audio_files(track_id, rel_path, format) values(?, ?, 'wav')",
                        (tid, f"audio/{tid[:2]}/{tid}.wav"))
         db.commit()

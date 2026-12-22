@@ -116,7 +116,7 @@ export function mountLibraryView(contenedor) {
 		text: null
 	};
 	const trackList = mountTrackList(cuerpo, {
-		contexto: () => ({ kind: "library" }),
+		contexto: () => ({ kind: "library", sort: orden.value }),
 		conAlbum: true,
 		conFecha: true,
 		reiniciarOrigen() {

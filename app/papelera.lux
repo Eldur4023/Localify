@@ -1,0 +1,159 @@
+# papelera.lux — Borrar tiene vuelta atrás durante 7 días.
+#
+# Al borrar una descarga o una canción, su carpeta pasa a <raíz>/.trash/<id>/song y sus filas a
+# tablas espejo (trash_<tabla>, con las mismas columnas más trash_id). Restaurar es el camino
+# inverso.
+
+fn List<string> papelera_tablas(bool todo):
+    if not todo:
+        return ["audio_files", "audio_originals"]
+    # en este orden: las demás apuntan a tracks
+    return ["tracks", "track_artists", "favorites", "playlist_items", "play_history", "lyrics", "youtube_matches", "audio_files", "audio_originals"]
+
+fn List<string> columnas_de(string tabla):
+    List<Json> f = await sqlite.query("select name from pragma_table_info(?)", tabla)
+    List<string> out = []
+    for int i in range(0, len(f)):
+        out.add(jstr(f[i]["name"], ""))
+    return out
+
+fn void papelera_init():
+    await sqlite.exec("""
+        create table if not exists trash(
+            id text primary key, track_id text not null, title text not null, artist text not null,
+            whole integer not null, dir text not null, rel_path text not null, size_bytes integer not null,
+            deleted_at integer not null default (unixepoch()))""")
+    List<string> tablas = papelera_tablas(true)
+    for int i in range(0, len(tablas)):
+        await sqlite.exec("create table if not exists trash_" + tablas[i] + "(trash_id text not null)")
+        # columnas que falten (también las que gane la tabla en versiones futuras)
+        List<string> ya = columnas_de("trash_" + tablas[i])
+        List<string> cols = columnas_de(tablas[i])
+        for int k in range(0, len(cols)):
+            if not ya.contains(cols[k]):
+                await sqlite.exec("alter table trash_" + tablas[i] + " add column " + cols[k])
+
+# Tira a la papelera el audio de una pista (`todo` = la canción entera: catálogo, listas,
+# favoritos e historial). Devuelve el id para deshacer; "" si no se pudo (y entonces no borra nada).
+fn string papelera_tirar(string tid, bool todo):
+    List<Json> f = await sqlite.query("""
+        select t.title, t.artist_display, af.rel_path, af.size_bytes, ao.duration_ms as original_ms
+        from tracks t left join audio_files af on af.track_id = t.id
+        left join audio_originals ao on ao.track_id = t.id where t.id = ?""", tid)
+    if len(f) == 0:
+        return ""
+    string rel = jstr(f[0]["rel_path"], "")
+    if rel == "" and not todo:
+        return ""
+    string id = nuevo_id()
+    string dir = ""
+    if rel != "" and os.is_file(ruta_audio_abs(rel)):
+        string raiz = biblioteca_raiz()
+        dir = os.path_join(raiz, ".trash", id)
+        string carpeta = carpeta_rel_de(tid)
+        try:
+            os.make_dir(dir)
+            if carpeta != "" and carpeta_es_de(os.path_join(raiz, carpeta), tid):
+                await os.move(os.path_join(raiz, carpeta), os.path_join(dir, "song"))
+                string padre = os.path_dirname(os.path_join(raiz, carpeta))
+                List<string>? resto = os.list_dir(padre)
+                if resto != null and len(resto) == 0:
+                    os.remove_dir(padre)
+            else:
+                os.make_dir(os.path_join(dir, "song"))
+                await os.move(ruta_audio_abs(rel), os.path_join(dir, "song", os.path_basename(rel)))
+        catch e:
+            log.error("papelera: no se pudo mover " + rel + ": " + str(e))
+            return ""
+    await sqlite.exec("insert into trash(id, track_id, title, artist, whole, dir, rel_path, size_bytes) values(?, ?, ?, ?, ?, ?, ?, ?)",
+        id, tid, jstr(f[0]["title"], ""), jstr(f[0]["artist_display"], ""), todo ? 1 : 0, dir, rel, jint(f[0]["size_bytes"], 0))
+    List<string> tablas = papelera_tablas(todo)
+    for int i in range(0, len(tablas)):
+        string cols = columnas_de(tablas[i]).join(", ")
+        string clave = tablas[i] == "tracks" ? "id" : "track_id"
+        await sqlite.exec("insert into trash_" + tablas[i] + "(trash_id, " + cols + ") select ?, " + cols + " from " + tablas[i] + " where " + clave + " = ?", id, tid)
+    if todo:
+        await sqlite.exec("delete from tracks where id = ?", tid)
+    else:
+        await sqlite.exec("delete from audio_files where track_id = ?", tid)
+        # editada: lo que se vuelva a bajar es la original, con su duración
+        if jint(f[0]["original_ms"], 0) > 0:
+            await sqlite.exec("update tracks set duration_ms = ? where id = ?", jint(f[0]["original_ms"], 0), tid)
+    await sqlite.exec("delete from audio_originals where track_id = ?", tid)
+    tocar_biblioteca()
+    if todo:
+        tocar_playlists()
+    return id
+
+fn List<Json> papelera_lista():
+    List<Json> f = await sqlite.query("select id, title, artist, whole, size_bytes, deleted_at from trash order by deleted_at desc, rowid desc")
+    List<Json> out = []
+    for int i in range(0, len(f)):
+        out.add({ "id": f[i]["id"], "title": f[i]["title"], "artist": f[i]["artist"], "whole": jint(f[i]["whole"], 0) == 1,
+                  "bytes": jint(f[i]["size_bytes"], 0), "deletedAt": jint(f[i]["deleted_at"], 0) })
+    return out
+
+fn bool papelera_restaurar(string id):
+    List<Json> f = await sqlite.query("select * from trash where id = ?", id)
+    if len(f) == 0:
+        return false
+    string tid = jstr(f[0]["track_id"], "")
+    bool todo = jint(f[0]["whole"], 0) == 1
+    string dir = jstr(f[0]["dir"], "")
+    string rel = jstr(f[0]["rel_path"], "")
+    List<Json> hay_pista = await sqlite.query("select 1 from tracks where id = ?", tid)
+    List<Json> hay_audio = await sqlite.query("select 1 from audio_files where track_id = ?", tid)
+    # borrada la canción después que su audio (se restaura antes la canción), o ya vuelta a bajar
+    if (not todo and len(hay_pista) == 0) or len(hay_audio) > 0:
+        return false
+    string nueva = rel
+    if dir != "":
+        string raiz = biblioteca_raiz()
+        try:
+            if rel.starts_with("audio/"):
+                os.make_dir(os.path_dirname(ruta_audio_abs(rel)))
+                await os.move(os.path_join(dir, "song", os.path_basename(rel)), ruta_audio_abs(rel))
+            else:
+                string carpeta = os.path_dirname(rel)
+                if os.path_exists(os.path_join(raiz, carpeta)):
+                    carpeta = carpeta_libre(tid, jstr(f[0]["artist"], ""), jstr(f[0]["title"], ""))
+                os.make_dir(os.path_dirname(os.path_join(raiz, carpeta)))
+                await os.move(os.path_join(dir, "song"), os.path_join(raiz, carpeta))
+                nueva = carpeta + "/" + os.path_basename(rel)
+        catch e:
+            log.error("papelera: no se pudo restaurar " + rel + ": " + str(e))
+            return false
+    List<string> tablas = papelera_tablas(todo)
+    for int i in range(0, len(tablas)):
+        string cols = columnas_de(tablas[i]).join(", ")
+        # la playlist (o el artista) pudo borrarse mientras tanto
+        string filtro = ""
+        if tablas[i] == "playlist_items":
+            filtro = " and playlist_id in (select id from playlists)"
+        elif tablas[i] == "track_artists":
+            filtro = " and artist_id in (select id from artists)"
+        await sqlite.exec("insert or ignore into " + tablas[i] + "(" + cols + ") select " + cols + " from trash_" + tablas[i] + " where trash_id = ?" + filtro, id)
+    await sqlite.exec("update audio_files set rel_path = ? where track_id = ?", nueva, tid)
+    await sqlite.exec("update tracks set duration_ms = coalesce((select cast(duration_ms as integer) from audio_files where track_id = tracks.id and duration_ms > 0), duration_ms) where id = ?", tid)
+    await sqlite.exec("delete from download_jobs where track_id = ?", tid)
+    papelera_olvidar(id, dir)
+    if todo:
+        srv_alta(tid)
+        tocar_playlists()
+    tocar_biblioteca()
+    return true
+
+fn void papelera_olvidar(string id, string dir):
+    if dir != "" and os.path_exists(dir):
+        os.remove_dir(dir, true)
+    List<string> tablas = papelera_tablas(true)
+    for int i in range(0, len(tablas)):
+        await sqlite.exec("delete from trash_" + tablas[i] + " where trash_id = ?", id)
+    await sqlite.exec("delete from trash where id = ?", id)
+
+# Borra de verdad lo que lleve en la papelera más de `segundos` (0 = todo). Devuelve cuántas.
+fn int papelera_vaciar(int segundos):
+    List<Json> f = await sqlite.query("select id, dir from trash where deleted_at <= ?", ahora() - segundos)
+    for int i in range(0, len(f)):
+        papelera_olvidar(jstr(f[i]["id"], ""), jstr(f[i]["dir"], ""))
+    return len(f)

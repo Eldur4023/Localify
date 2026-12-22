@@ -2169,11 +2169,32 @@ a.boton { text-decoration: none; }
 .editor__pista { position: relative; flex: 1; min-height: 180px; display: flex; flex-direction: column; background: var(--bg-elevated); border-radius: var(--radius-md); overflow: hidden; }
 .editor__regla { height: 24px; width: 100%; flex: none; cursor: text; border-bottom: 1px solid var(--border-subtle); }
 .editor__onda { flex: 1; width: 100%; min-height: 0; cursor: text; touch-action: none; }
-.editor__scroll { overflow-x: auto; overflow-y: hidden; height: 14px; }
-.editor__relleno { height: 1px; }
+.editor__mini { height: 36px; width: 100%; flex: none; cursor: grab; touch-action: none; border-bottom: 1px solid var(--border-subtle); }
+.editor__reloj { min-width: 5.5em; padding-inline: var(--sp-2); font-variant-numeric: tabular-nums; }
+.editor__txt.is-active { background: var(--accent); color: var(--text-on-accent); }
+.editor__tiempos { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-3); }
+.editor__tiempo { display: flex; align-items: center; gap: var(--sp-2); padding-inline: var(--sp-2); font-size: var(--fs-sm); }
+.editor__tiempo input { width: 6.5em; min-width: 0; }
+.editor [hidden] { display: none; }
 .editor__pie { display: flex; justify-content: space-between; gap: var(--sp-3); color: var(--text-subdued); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
 .editor__estado { color: var(--text-base); }
 .editor__ayuda { margin: 0; color: var(--text-muted); font-size: var(--fs-xs); }
+
+/* ── Descargas y papelera ────────────────────────────────────────────────── */
+
+.descargas__cabecera { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); margin-block-end: var(--sp-4); }
+.descargas__lista { list-style: none; margin: 0; padding: 0; }
+.descargas__fila { display: flex; align-items: center; gap: var(--sp-4); padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); }
+.descargas__fila:hover { background: var(--bg-tinted); }
+.descargas__textos { flex: 1; min-width: 0; }
+.descargas__nombre, .descargas__artista { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.descargas__artista { color: var(--text-subdued); font-size: var(--fs-sm); }
+.descargas__estado { flex: 1; color: var(--text-subdued); font-size: var(--fs-sm); }
+.descargas__estado.is-fallida { color: var(--danger); }
+.descargas__acciones { display: flex; gap: var(--sp-1); }
+
+.aviso { position: fixed; inset-block-end: 110px; inset-inline-start: 50%; transform: translateX(-50%); z-index: 150; display: flex; align-items: center; gap: var(--sp-4); max-width: calc(100vw - 2 * var(--sp-4)); padding: var(--sp-3) var(--sp-4); border-radius: var(--radius-md); background: var(--text-base); color: #000; font-size: var(--fs-sm); }
+.aviso__accion { border: 0; background: none; color: inherit; font: inherit; font-weight: var(--fw-medium); text-decoration: underline; cursor: pointer; }
 
 /* ── Portadas anchas (miniaturas de vídeo) ───────────────────────────────── */
 

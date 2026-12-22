@@ -40,6 +40,7 @@ import { abrirMenu } from "./menu.js";
 import { opcionesDePista } from "./opciones-pista.js";
 import { arrastrable, reordenable } from "./dnd.js";
 import { icono } from "./icons.js";
+import { motivo } from "./motivo.js";
 import { mountVirtualList } from "./virtual-list.js";
 import { nodo } from "./dom.js";
 /** Altura de fila. Debe coincidir con `.track` en el CSS. */
@@ -129,7 +130,7 @@ function pintarFallida(el, reasonKey) {
 	el._clave = `failed:${reasonKey}`;
 	el.className = "track__state track__state--failed";
 	el.replaceChildren(iconoClonado("refresh", 16));
-	el.title = `${t(reasonKey)} — ${t("tracks.redownload")}`;
+	el.title = `${motivo(reasonKey).texto} — ${t("tracks.redownload")}`;
 	// Un clic vuelve a descargarla: la fila pasa a "0 %" y los eventos de descarga la llevan
 	// hasta el final (o de vuelta a fallida)
 	el.onclick = (e) => {

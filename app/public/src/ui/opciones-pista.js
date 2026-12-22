@@ -1,11 +1,26 @@
-import { library, playlists, player, queue } from "../ipc/client.js";
+import { library, playlists, player, queue, trash } from "../ipc/client.js";
 import { t } from "../i18n/index.js";
+import { avisar } from "./aviso.js";
+import { mostrarError } from "./error-overlay.js";
 import { confirmar, pedirTexto } from "./dialogo.js";
 import { editarPista } from "./editar-pista.js";
 import { elegirCandidato } from "./reasignar-metadatos.js";
 /** El editor de audio es solo de escritorio (en el móvil no hay ffmpeg ni pantalla para él). */
 let escritorio = false;
 void fetch("/api/capabilities").then((r) => r.json()).then((c) => { escritorio = !c.mobile; }).catch(() => {});
+/** Borra (a la papelera) y ofrece deshacerlo. */
+async function borrarConVuelta(promesa, texto, alCambiar) {
+	const { trashId } = await promesa;
+	if (!trashId) {
+		mostrarError(t("trash.failed"), "");
+		return;
+	}
+	alCambiar?.();
+	avisar(texto, {
+		texto: t("trash.undo"),
+		ejecutar: () => void trash.restore(trashId).then(() => alCambiar?.()).catch(() => mostrarError(t("trash.restore_failed"), ""))
+	});
+}
 /** Longitud máxima del nombre de una playlist, la misma que acepta el backend. */
 const MAX_NOMBRE = 100;
 /**
@@ -141,11 +156,10 @@ export function opcionesDePista(pista, ctx) {
 			etiqueta: t("menu.delete_download"),
 			icono: "close",
 			ejecutar: async () => {
-				// Sin confirmación: no se pierde nada que no se recupere solo. La
-				// canción sigue en sus playlists y vuelve a bajarse al reproducirla,
-				// así que preguntar sería un paso de más para algo reversible.
-				await library.deleteDownload(pista.id);
-				ctx.alCambiar?.();
+				// Las propias (importadas o hechas con el editor) no se vuelven a bajar: se
+				// pregunta. Las demás, no; y todas se pueden deshacer.
+				if (pista.id.startsWith("local_") && !await confirmar(t("menu.delete_download"), t("menu.delete_track_do"), t("menu.delete_own_confirm"))) return;
+				await borrarConVuelta(library.deleteDownload(pista.id), t("trash.download_deleted", { title: pista.title }), ctx.alCambiar);
 			}
 		});
 		if (escritorio) menu.push({
@@ -201,8 +215,7 @@ export function opcionesDePista(pista, ctx) {
 		ejecutar: async () => {
 			const seguro = await confirmar(t("menu.delete_track"), t("menu.delete_track_do"), t("menu.delete_track_confirm"));
 			if (!seguro) return;
-			await library.deleteTrack(pista.id);
-			ctx.alCambiar?.();
+			await borrarConVuelta(library.deleteTrack(pista.id), t("trash.track_deleted", { title: pista.title }), ctx.alCambiar);
 		}
 	});
 	return menu;

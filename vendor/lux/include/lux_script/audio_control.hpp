@@ -19,12 +19,12 @@ namespace lux_script {
 struct AudioControl {
     // Replaces what is playing. start_ms = where to begin, duration_ms = the
     // track's length from its metadata (the crossfade needs it). Returns
-    // false if the engine did not accept it.
+    // false if the engine did not accept it. gain_db = per-track loudness gain.
     std::function<bool(const std::string& path, const std::string& track_id,
-                       int start_ms, int duration_ms, bool play)> load;
+                       int start_ms, int duration_ms, bool play, double gain_db)> load;
     // What plays after the current track, decoded ahead for a gapless or
     // crossfaded handover. An empty path clears it.
-    std::function<void(const std::string& path, const std::string& track_id, int duration_ms)> preload;
+    std::function<void(const std::string& path, const std::string& track_id, int duration_ms, double gain_db)> preload;
     std::function<void()>                    play;
     std::function<void()>                    pause;
     std::function<void()>                    stop;

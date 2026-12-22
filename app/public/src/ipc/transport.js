@@ -40,7 +40,6 @@ function diferir(antes, ahora) {
 	const vistas = new Set();
 	for (const d of ahora.downloads) {
 		vistas.add(d.trackId);
-		const p = previas.get(d.trackId);
 		if (d.state === "downloading") {
 			const total = d.bytesTotal > 0 ? d.bytesTotal : 0;
 			// fracción 0..1 — igual que `availability.progress` en el DTO inicial;
@@ -55,27 +54,25 @@ function diferir(antes, ahora) {
 				emitir("downloadProgress", { trackId: d.trackId, percent: frac });
 			}
 		}
-		if (p && p.state !== "failed" && d.state === "failed") {
-			emitir("downloadFailed", { trackId: d.trackId, reasonKey: d.lastError ?? "download.failed", attempts: d.attempts });
-			emitir("availabilityChanged", {
-				trackId: d.trackId,
-				availability: { kind: "failed", reasonKey: d.lastError ?? "download.failed", attempts: d.attempts },
-			});
-		}
 	}
-	for (const [tid, p] of previas) {
+	for (const tid of previas.keys()) {
 		if (!vistas.has(tid)) moduleState.delete("throttle:" + tid);
-		if (!vistas.has(tid) && p.state !== "failed") {
-			// el trabajo desapareció: o terminó bien (se borra la fila al
-			// finalizar) o lo borró un wipe
-			emitir("downloadCompleted", { trackId: tid });
-			// local o en streaming (con ese ajuste se borra la copia): lo dice el backend
+		if (!vistas.has(tid)) {
+			// el trabajo desapareció: o terminó bien (se borra la fila al finalizar), o se
+			// canceló, o falló (la foto solo lleva los activos). Lo dice el backend.
 			invocar("library_availability", { trackId: tid })
-				.then((availability) => emitir("availabilityChanged", { trackId: tid, availability }))
+				.then((availability) => {
+					if (availability.kind === "failed") emitir("downloadFailed", { trackId: tid, reasonKey: availability.reasonKey, attempts: availability.attempts });
+					else if (availability.kind !== "absent") emitir("downloadCompleted", { trackId: tid });
+					emitir("availabilityChanged", { trackId: tid, availability });
+				})
 				.catch(() => emitir("availabilityChanged", { trackId: tid, availability: { kind: "local", format: "opus", bytes: 0 } }));
 		}
 	}
 
+	if (ahora.skipped && ahora.skipped !== antes.skipped) {
+		emitir("trackSkipped", { title: ahora.skipped.slice(ahora.skipped.indexOf(":") + 1) });
+	}
 	if (ahora.libraryStamp !== antes.libraryStamp) emitir("libraryChanged", { scope: "tracks" });
 	if (ahora.playlistStamp !== antes.playlistStamp) emitir("playlistChanged", { kind: ahora.playlistChangeKind ?? "" });
 	if (ahora.settingsStamp !== antes.settingsStamp) emitir("settingsChanged", {});

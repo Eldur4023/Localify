@@ -289,6 +289,12 @@ fn void db_init():
     # servidor es mayor, la copia de este equipo es vieja y se vuelve a bajar (traer_nube).
     if len(await sqlite.query("select 1 from pragma_table_info('audio_files') where name = 'srv_rev'")) == 0:
         await sqlite.exec("alter table audio_files add column srv_rev integer not null default 0")
+    # Ganancia (dB) para igualar el volumen entre canciones; null = sin medir (volumen.lux).
+    if len(await sqlite.query("select 1 from pragma_table_info('audio_files') where name = 'gain_db'")) == 0:
+        await sqlite.exec("alter table audio_files add column gain_db real")
+    # El audio de antes de la primera edición: original.<format> en la carpeta de la canción (editor.lux).
+    await sqlite.exec("create table if not exists audio_originals(track_id text primary key, format text not null, duration_ms integer not null)")
+    papelera_init()
     # Al abrir la app no se sigue sonando: se restaura EN PAUSA en la última
     # posición conocida, como el original.
     await sqlite.exec("update player_state set status = 'paused' where id = 1 and status = 'playing'")

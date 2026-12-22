@@ -336,10 +336,10 @@ void install_audio_hooks() {
     auto& e = audio_engine();
     e.start_device();   // a failure leaves the engine silent but usable: the backend sees it in status()
 
-    ctl.load = [&e](const std::string& path, const std::string& id, int start_ms, int dur_ms, bool play) {
-        return e.load(path, id, start_ms, dur_ms, play);
+    ctl.load = [&e](const std::string& path, const std::string& id, int start_ms, int dur_ms, bool play, double gain_db) {
+        return e.load(path, id, start_ms, dur_ms, play, gain_db);
     };
-    ctl.preload       = [&e](const std::string& path, const std::string& id, int dur_ms) { e.preload(path, id, dur_ms); };
+    ctl.preload       = [&e](const std::string& path, const std::string& id, int dur_ms, double gain_db) { e.preload(path, id, dur_ms, gain_db); };
     ctl.play          = [&e] { e.play(); };
     ctl.pause         = [&e] { e.pause(); };
     ctl.stop          = [&e] { e.stop(); };

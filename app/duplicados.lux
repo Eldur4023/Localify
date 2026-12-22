@@ -60,6 +60,8 @@ fn void fusionar_pistas(string keep, string drop):
             await sqlite.exec("delete from download_jobs where track_id = ?", keep)
         else:
             borrar_audio_pista(drop)
+            await sqlite.exec("delete from audio_originals where track_id = ?", drop)
+    await sqlite.exec("update or ignore audio_originals set track_id = ? where track_id = ?", keep, drop)
     # reproductor y colas (los ids van entre comillas dentro del JSON)
     string a = "\"" + drop + "\""
     string b = "\"" + keep + "\""

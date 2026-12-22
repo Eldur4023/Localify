@@ -8,14 +8,16 @@ function artistas(c) {
 }
 /**
 * Abre el diálogo con `consultaInicial` ya escrita. Resuelve al candidato
-* elegido, o a `null` si se cancela sin elegir ninguno.
+* elegido, o a `null` si se cancela sin elegir ninguno. `opciones`: otro título, otra
+* búsqueda (`buscar`) y cómo se describe cada resultado (`detalle`).
 */
-export function elegirCandidato(consultaInicial) {
+export function elegirCandidato(consultaInicial, opciones = {}) {
+	const detalleDe = opciones.detalle ?? artistas;
 	return new Promise((resolver) => {
 		const dlg = nodo("dialog", "dialogo dialogo--reasignar");
 		const form = document.createElement("form");
 		form.method = "dialog";
-		const h = nodo("h2", "dialogo__titulo", t("reassign.title"));
+		const h = nodo("h2", "dialogo__titulo", opciones.titulo ?? t("reassign.title"));
 		const fila = nodo("div", "reasignar__busqueda");
 		const entrada = document.createElement("input");
 		entrada.type = "text";
@@ -48,7 +50,7 @@ export function elegirCandidato(consultaInicial) {
 				const titulo = nodo("span", "reasignar__opcion-titulo", c.title);
 				const detalle = nodo("span", "reasignar__opcion-detalle");
 				const partes = [
-					artistas(c),
+					detalleDe(c),
 					c.album?.title,
 					duracion(c.durationMs)
 				].filter((p) => Boolean(p));
@@ -72,7 +74,7 @@ export function elegirCandidato(consultaInicial) {
 			estado.hidden = false;
 			estado.textContent = t("common.loading");
 			try {
-				const candidatos = await library.searchCandidates(consulta, LIMITE);
+				const candidatos = await (opciones.buscar ?? library.searchCandidates)(consulta, LIMITE);
 				pintarResultados(candidatos);
 			} catch (e) {
 				estado.hidden = false;
